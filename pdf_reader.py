@@ -81,6 +81,7 @@ def _extract_with_vision(pdf_path: str, client: Groq) -> dict:
         messages=[{"role": "user", "content": content}],
         temperature=0,
         max_tokens=3000,
+        response_format={"type": "json_object"},
     )
 
     return json.loads(_clean_json(response.choices[0].message.content))
@@ -110,6 +111,7 @@ def _validate_with_reasoning(data: dict, client: Groq) -> dict:
         ],
         temperature=0,
         max_tokens=3000,
+        response_format={"type": "json_object"},
     )
 
     return json.loads(_clean_json(response.choices[0].message.content))
