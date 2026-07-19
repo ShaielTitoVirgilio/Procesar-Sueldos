@@ -27,6 +27,9 @@ def _pdf_to_base64_images(pdf_path: str) -> list[str]:
 
 
 def _clean_json(raw: str) -> str:
+    raw = raw or ""
+    if "</think>" in raw:
+        raw = raw.split("</think>", 1)[1]
     if "```" in raw:
         parts = raw.split("```")
         raw = parts[1] if len(parts) > 1 else parts[0]
@@ -80,8 +83,9 @@ def _extract_with_vision(pdf_path: str, client: Groq) -> dict:
         model=VISION_MODEL,
         messages=[{"role": "user", "content": content}],
         temperature=0,
-        max_tokens=3000,
+        max_tokens=4000,
         response_format={"type": "json_object"},
+        reasoning_effort="none",
     )
 
     return json.loads(_clean_json(response.choices[0].message.content))
@@ -110,8 +114,9 @@ def _validate_with_reasoning(data: dict, client: Groq) -> dict:
             {"role": "user", "content": prompt},
         ],
         temperature=0,
-        max_tokens=3000,
+        max_tokens=4000,
         response_format={"type": "json_object"},
+        reasoning_effort="none",
     )
 
     return json.loads(_clean_json(response.choices[0].message.content))
