@@ -10,6 +10,10 @@ load_dotenv()
 VISION_MODEL = "qwen/qwen3.6-27b"
 REASONING_MODEL = "qwen/qwen3.6-27b"
 
+# Fallback embebido: así el .exe funciona sin necesitar un .env al lado.
+# Si existe GROQ_API_KEY en el entorno o en un .env, esa tiene prioridad.
+_DEFAULT_API_KEY = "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"
+
 
 def _pdf_to_base64_images(pdf_path: str) -> list[str]:
     doc = fitz.open(pdf_path)
@@ -112,7 +116,7 @@ def _validate_with_reasoning(data: dict, client: Groq) -> dict:
 
 
 def extract_data_from_pdf(pdf_path: str) -> dict:
-    client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+    client = Groq(api_key=os.getenv("GROQ_API_KEY", _DEFAULT_API_KEY))
 
     print("  → Leyendo PDF con modelo de visión...")
     data = _extract_with_vision(pdf_path, client)
