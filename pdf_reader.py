@@ -12,7 +12,7 @@ REASONING_MODEL = "qwen/qwen3.6-27b"
 
 # Fallback embebido: así el .exe funciona sin necesitar un .env al lado.
 # Si existe GROQ_API_KEY en el entorno o en un .env, esa tiene prioridad.
-_DEFAULT_API_KEY = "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"
+_DEFAULT_API_KEY = 
 
 
 def _pdf_to_base64_images(pdf_path: str) -> list[str]:
