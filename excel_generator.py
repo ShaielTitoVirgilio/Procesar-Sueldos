@@ -53,6 +53,11 @@ FMT_HORAS = "[h]:mm:ss"
 FMT_HORAS_OPC = '[h]:mm:ss;[h]:mm:ss;"—"'
 FMT_MONEDA = '"$" #,##0.00'
 FMT_FECHA_HORA = "DD/MM/YYYY  HH:MM:SS"
+# Para las celdas que completa el liquidador: si escribe solo la hora, Excel
+# guarda una fracción de día (menor a 1) y con un formato de fecha eso se ve
+# como "00/01/1900". La condición [<1] hace que en ese caso muestre solo la
+# hora, y que siga mostrando la fecha completa si la escribe entera.
+FMT_FECHA_HORA_EDITABLE = "[<1]HH:MM:SS;DD/MM/YYYY  HH:MM:SS"
 
 COLUMNAS = 7  # A..G
 UN_MINUTO_EN_HORAS = 1 / 60
@@ -304,10 +309,12 @@ def _seccion_anomalias(ws, fila, anomalos):
         _escribir(ws, fila, 1, turno["dia_jornada"], bg=ROJO_CLARO)
         _escribir(ws, fila, 2, None if entrada_editable else turno["inicio"],
                   bg=BLANCO if entrada_editable else ROJO_CLARO,
-                  formato=FMT_FECHA_HORA)
+                  formato=FMT_FECHA_HORA_EDITABLE if entrada_editable
+                  else FMT_FECHA_HORA)
         _escribir(ws, fila, 3, None if salida_editable else turno["fin"],
                   bg=BLANCO if salida_editable else ROJO_CLARO,
-                  formato=FMT_FECHA_HORA)
+                  formato=FMT_FECHA_HORA_EDITABLE if salida_editable
+                  else FMT_FECHA_HORA)
 
         horas, extras, nocturnas = _formulas_anomalia(turno, fila)
         _escribir(ws, fila, 4, horas, bold=True, bg=VERDE_CLARO, formato=FMT_HORAS)
