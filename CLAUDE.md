@@ -60,11 +60,14 @@ Flujo: PDF → marcaciones planas → turnos → cálculos → Excel.
 pdf_parser.py   Parser DETERMINISTA con PyMuPDF find_tables(). Los PDFs traen
                 capa de texto, así que las columnas se leen literal. Lee la
                 columna "Ent / Sal" tal cual: no puede confundir entrada con
-                salida. Devuelve la lista plana de marcaciones + total del
-                período. No hay IA en ninguna parte del pipeline.
+                salida. No hay IA en ninguna parte del pipeline.
+                parse_empleados() devuelve UNA LISTA: el reporte puede traer
+                una persona o el departamento entero. Cada bloque abre con el
+                nombre en la columna Registrador y cierra con su fila
+                "Total Período"; los bloques arrancan y terminan a mitad de
+                página, así que el corte es por fila, no por página.
                 Lanza PDFSinTextoError si el PDF no tiene capa de texto
-                (escaneado) y ReporteInvalidoError si el contenido no se puede
-                liquidar (más de un empleado, marcaciones sin fecha).
+                (escaneado) y ReporteInvalidoError si hay marcaciones sin fecha.
 
 shifts.py       Empareja las marcaciones en turnos y detecta anomalías. Como el
                 reporte trae la fecha de cada marcación, no hay que inferir nada
@@ -73,10 +76,11 @@ shifts.py       Empareja las marcaciones en turnos y detecta anomalías. Como el
 calculator.py   Totales sobre turnos válidos + conciliación contra las columnas
                 del reporte original.
 
-excel_generator.py  Excel con una fila por turno (entrada y salida como fecha+hora
-                    completas), tabla aparte de anomalías con columna a completar
-                    a mano, sección de cálculo con fórmulas vivas, ajustes y
-                    conciliación.
+excel_generator.py  Un libro con UNA PESTAÑA POR EMPLEADO, todas iguales: una
+                    fila por turno (entrada y salida como fecha+hora completas),
+                    tabla aparte de anomalías para completar a mano, cálculo,
+                    subtotal y ajustes. Cada pestaña lleva su propio VALOR POR
+                    HORA en una celda editable que las fórmulas referencian.
 
 templates/index.html  UI vanilla JS. Drag & drop del PDF, input de precio,
                       fetch POST a /procesar, descarga automática del blob.
@@ -101,12 +105,17 @@ app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
   reporte) queda **fuera de todos los totales** y se liquida a mano. La
   granularidad es el **turno**, no el día: si un día tiene un turno bueno y uno
   roto, el bueno se liquida igual.
-- El Excel deja para completar a mano: Antigüedad, Extra, Adelantos y las horas
-  de las jornadas anómalas.
+- El Excel deja para completar a mano: Antigüedad, Extra, Adelantos, el TOTAL A
+  PAGAR final y las jornadas anómalas.
+- En las anomalías **falta una marca**, la celda queda en blanco y basta escribir
+  la hora (`01:17`): el día lo resuelve `MOD(salida-entrada,1)`, que da el tiempo
+  transcurrido asumiendo menos de 24hs. Si el reloj **sí registró las dos** pero
+  la jornada no cierra, la marca queda a la vista para corregirla y la fila no
+  suma nada hasta que el lapso baje de 16hs.
 
 ## Estructura de datos interna
 
-`extract_data_from_pdf()` devuelve:
+`parse_empleados()` devuelve una **lista** con un diccionario por empleado:
 
 ```python
 {
@@ -120,7 +129,7 @@ app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
   "total_periodo": 199.553,   # horas decimales, del propio reporte
   "reg_periodo": 184.477,
   "ext_periodo": 15.076,
-  "origen": "parser",          # o "vision"
+  "origen": "parser",
 }
 ```
 
@@ -135,7 +144,8 @@ app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
 
 ## Validación contra reportes reales
 
-El pipeline concilia exacto contra los totales del propio reporte:
+El pipeline concilia exacto contra los totales del propio reporte. Junio 2026,
+reportes individuales:
 
 | Empleado | Turnos válidos | Anomalías | Horas liquidadas | Total del reporte |
 |---|---|---|---|---|
@@ -145,6 +155,15 @@ El pipeline concilia exacto contra los totales del propio reporte:
 
 Las extras también coinciden al segundo con la columna `EXT` del reporte en los
 casos sin turnos partidos (Fernanda, Gabi).
+
+Julio 2026, reporte del departamento entero (`todos.pdf`, 12 empleados en 23
+páginas): los 12 concilian, y las cifras de los 5 que además tienen reporte
+individual (Fernanda, Gabriela Benítez, Jakelin, Joaquín, Magali) coinciden al
+segundo entre las dos formas de procesarlos.
+
+Casos reales que conviene tener presentes: **Alejandra** cerró julio con 0 horas
+y 25 marcaciones incompletas (no le funcionó el fichaje en todo el mes), y
+**Magali** trae una fila corrupta de 369:26:05 igual que la de Joaquín en junio.
 
 ## Sin IA y sin red
 
