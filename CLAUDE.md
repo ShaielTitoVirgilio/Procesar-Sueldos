@@ -4,7 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Qué hace este proyecto
 
-Sistema de liquidación de sueldos. Recibe un PDF con el reporte de horarios de un empleado (entrada, salida, horas trabajadas por día), lo lee con un LLM de visión, calcula horas extras y nocturnas, y genera un Excel descargable con el detalle de la liquidación.
+Sistema de liquidación de sueldos. Recibe el PDF de "Hoja de Tiempos" que exporta
+el reloj de fichadas de la empresa, lo parsea, empareja las marcaciones en turnos,
+calcula horas extras y nocturnas, y genera un Excel descargable con la liquidación.
 
 Se usa localmente: el usuario corre `python3 app.py` y accede a `http://localhost:5000`.
 
@@ -20,89 +22,149 @@ python3 app.py
 
 # Versión CLI (alternativa sin web)
 python3 main.py
+
+# Probar el pipeline contra reportes reales y ver la conciliación
+python3 probar_reportes.py <carpeta_salida> <reporte.pdf> [...]
 ```
+
+El entorno del usuario corre **Python 3.9.6**. No usar sintaxis de 3.10+
+(`int | None` evaluado en runtime, `match`, etc.) sin `from __future__ import annotations`.
+
+## El formato del reporte de entrada
+
+Esto es lo más importante de entender, porque casi todos los bugs históricos
+salieron de malinterpretarlo.
+
+El PDF **no es una tabla de días**: es un **log cronológico de marcaciones**.
+Columnas: `Depto. | Día | Fecha | Registrador | Hora | Ent / Sal | Comentarios | HHH:mm:ss | REG | EXT`.
+
+- Los empleados entran ~18:00 y salen de madrugada, así que **una jornada continua
+  cruza la medianoche** y aparece partida en dos filas con fechas distintas.
+- La fila con fecha `jun. 02` contiene tanto el `Salió` que **cierra** el turno del
+  día 01 como el `Entró` que **abre** el turno del día 02. Leerlo como
+  "entro/salio del día 2" es el error clásico.
+- La columna `Fecha` solo aparece en la primera fila de cada grupo; las siguientes
+  vienen vacías y **heredan** la fecha de arriba.
+- La duración (`HHH:mm:ss`) aparece en la fila del `Salió` que cierra el turno.
+- `REG`/`EXT` del reporte se calculan **por día**, no por turno continuo.
+- Hay turnos partidos (mediodía + noche) y marcaciones faltantes
+  (`Faltó Marcación`), a veces varias el mismo día.
+- El reporte puede traer basura propia: en un caso real una fila daba `750:59:53`
+  porque la entrada había quedado fuera del período.
 
 ## Arquitectura
 
-El flujo completo es lineal: PDF → imágenes → LLM visión → LLM razonamiento → cálculos Python → Excel.
+Flujo: PDF → marcaciones planas → turnos → cálculos → Excel.
 
 ```
-app.py          Flask web server. Un solo endpoint POST /procesar que recibe
-                el PDF y precio_hora, orquesta el pipeline y devuelve el .xlsx.
+pdf_parser.py   Parser DETERMINISTA con PyMuPDF find_tables(). Los PDFs traen
+                capa de texto, así que las columnas se leen literal. Lee la
+                columna "Ent / Sal" tal cual: no puede confundir entrada con
+                salida. Devuelve la lista plana de marcaciones + total del
+                período. No hay IA en ninguna parte del pipeline.
+                Lanza PDFSinTextoError si el PDF no tiene capa de texto
+                (escaneado) y ReporteInvalidoError si el contenido no se puede
+                liquidar (más de un empleado, marcaciones sin fecha).
 
-pdf_reader.py   Dos pasos con Groq:
-                1. _extract_with_vision(): convierte cada página del PDF a PNG
-                   (PyMuPDF a 2x zoom), manda las imágenes al modelo de visión
-                   y parsea el JSON resultante.
-                2. _validate_with_reasoning(): pasa el JSON al modelo de texto
-                   para corregir errores de formato antes de seguir.
+shifts.py       Empareja las marcaciones en turnos y detecta anomalías. Como el
+                reporte trae la fecha de cada marcación, no hay que inferir nada
+                para cruzar la medianoche. También calcula el solape nocturno.
 
-calculator.py   Lógica de negocio pura (sin dependencias externas):
-                - Horas extras: exceso sobre 8hs/día, sumado entre todos los días.
-                - Horas nocturnas: si salio < "12:xx", esas horas desde medianoche
-                  son nocturnas (los empleados entran ~18hs y salen en madrugada).
-                - Horas nocturnas se pagan al 20% del precio/hora.
-                - Horas extras se pagan al 100% adicional (ya están en el total).
+calculator.py   Totales sobre turnos válidos + conciliación contra las columnas
+                del reporte original.
 
-excel_generator.py  Construye el .xlsx con openpyxl. Estructura fija de 7 columnas
-                    (A-G). Primero la tabla de detalle igual al PDF, luego las filas
-                    de cálculo, y al final filas en blanco para completar a mano:
-                    Antigüedad, Adelantos, Extra y Total.
+excel_generator.py  Excel con una fila por turno (entrada y salida como fecha+hora
+                    completas), tabla aparte de anomalías con columna a completar
+                    a mano, sección de cálculo con fórmulas vivas, ajustes y
+                    conciliación.
 
 templates/index.html  UI vanilla JS. Drag & drop del PDF, input de precio,
                       fetch POST a /procesar, descarga automática del blob.
+
+app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
+                pipeline y devuelve el .xlsx.
 ```
-
-## Modelos Groq permitidos
-
-```python
-VISION_MODEL    = "qwen/qwen3.6-27b"  # lee el PDF (único modelo con visión en Groq)
-REASONING_MODEL = "qwen/qwen3.6-27b"  # valida el JSON
-```
-
-Otros modelos permitidos en la organización: `llama-3.1-8b-instant`, `whisper-large-v3-turbo`.
-
-Nota: `meta-llama/llama-4-scout-17b-16e-instruct` (modelo de visión anterior) y `llama-3.3-70b-versatile` (modelo de razonamiento anterior) fueron dados de baja por Groq. `qwen/qwen3.6-27b` es, al momento de esta nota, el único modelo con soporte de visión disponible en Groq y se usa también para el paso de razonamiento.
-
-## Estructura del JSON interno
-
-`extract_data_from_pdf()` devuelve siempre este formato:
-
-```json
-{
-  "nombre": "NOMBRE EN MAYÚSCULAS",
-  "periodo": "Desde abr. 15 / 2026 ...",
-  "registros": [
-    {
-      "dia": "lu.",
-      "fecha": "abr. 20, 2026",
-      "entro": "18:19:38",
-      "salio": "02:12:56",
-      "comentarios": null,
-      "horas_trabajadas": "007:53:18"
-    }
-  ],
-  "total_horas": "066:58:51"
-}
-```
-
-Cuando hay "Faltó Marcación", `salio`, `entro` o `horas_trabajadas` vienen como `null`. Las filas con `horas_trabajadas: null` se ignoran en todos los cálculos.
 
 ## Reglas de negocio clave
 
-- **Horas extras**: `max(0, horas_trabajadas_dia - 8)` por día. Se suman. Se pagan × precio_hora (el empleado ya cobra esas horas en el total, esto es el adicional).
-- **Horas nocturnas**: si `int(salio.split(":")[0]) < 12` → todas esas horas desde medianoche son nocturnas. Se pagan × `precio_hora * 0.20`.
-- El Excel deja en blanco (para completar a mano) Antigüedad, Adelantos, Extra y Total final.
+- **Turno** = jornada continua (un `Entró` y el `Salió` que lo cierra). Se imputa
+  al día en que **arrancó**, no al día en que cerró.
+- **Horas extras**: `max(0, horas_turno - 8)` **por jornada continua**, no por día.
+  Un día con dos turnos de 5hs y 3hs **no** genera extras. El reporte original sí
+  las cuenta por día, así que los totales pueden diferir a propósito; la sección
+  de conciliación del Excel lo deja explícito.
+- **Horas nocturnas**: las trabajadas entre **00:00 y 06:30**, calculadas como
+  solape real del intervalo del turno con esa ventana. Se pagan al **20%** del
+  valor hora, además de las horas comunes.
+- **Anomalías**: todo turno con marcación incompleta (faltó marcar, huérfano,
+  salida anterior a la entrada, más de 16hs, o discrepancia con la duración del
+  reporte) queda **fuera de todos los totales** y se liquida a mano. La
+  granularidad es el **turno**, no el día: si un día tiene un turno bueno y uno
+  roto, el bueno se liquida igual.
+- El Excel deja para completar a mano: Antigüedad, Extra, Adelantos y las horas
+  de las jornadas anómalas.
 
-## Variables de entorno
+## Estructura de datos interna
 
-Solo una: `GROQ_API_KEY` en `.env`. El `.gitignore` ya la excluye.
+`extract_data_from_pdf()` devuelve:
+
+```python
+{
+  "nombre": "FERNANDA",
+  "periodo": "Desde jun. 01 / 2026 0:0:0 Hasta jun. 30 / 2026 23:59:59",
+  "marcaciones": [
+    {"fecha": date(2026, 6, 1), "dia": "lu.", "hora": time(18, 32, 20), "tipo": "E",
+     "comentarios": None, "horas_reporte": None,
+     "reg_reporte": None, "ext_reporte": None},
+  ],
+  "total_periodo": 199.553,   # horas decimales, del propio reporte
+  "reg_periodo": 184.477,
+  "ext_periodo": 15.076,
+  "origen": "parser",          # o "vision"
+}
+```
+
+`construir_turnos(marcaciones)` devuelve turnos:
+
+```python
+{"fecha_jornada": date, "dia_jornada": "lu.", "inicio": datetime|None,
+ "fin": datetime|None, "horas": float, "horas_reporte": float|None,
+ "extras": float, "nocturnas": float, "valido": bool,
+ "motivo": str|None, "comentarios": str|None}
+```
+
+## Validación contra reportes reales
+
+El pipeline concilia exacto contra los totales del propio reporte:
+
+| Empleado | Turnos válidos | Anomalías | Horas liquidadas | Total del reporte |
+|---|---|---|---|---|
+| FERNANDA | 24 | 0 | 199:33:12 | 199:33:12 ✓ |
+| GABI TECHERA | 10 | 9 | 076:07:33 | 076:07:33 ✓ |
+| JOAQUIN | 25 | 11 | 141:17:40 | 908:43:13 (incluye 750:59:53 de basura) |
+
+Las extras también coinciden al segundo con la columna `EXT` del reporte en los
+casos sin turnos partidos (Fernanda, Gabi).
+
+## Sin IA y sin red
+
+El proyecto **no usa ningún LLM** y no hace llamadas de red. Se sacó Groq por
+completo (commit de agosto 2026): el reporte se parsea de forma determinista, así
+que el mismo PDF siempre da el mismo resultado. No hay variables de entorno ni
+`.env` que configurar.
+
+Si algún día llega un PDF escaneado, el parser tira `PDFSinTextoError` con un
+mensaje claro en vez de intentar adivinar.
 
 ## Compilar el .exe de Windows
 
-No se puede generar el `.exe` desde macOS/Linux (PyInstaller no compila cruzado). El build corre en un runner de Windows vía GitHub Actions:
+No se puede generar el `.exe` desde macOS/Linux (PyInstaller no compila cruzado).
+El build corre en un runner de Windows vía GitHub Actions:
 
-- `procesar_sueldos.spec` — spec de PyInstaller (modo onefile). Empaqueta `templates/` dentro del exe.
-- `.github/workflows/build-windows-exe.yml` — corre en cada push a `main` (o manual con "Run workflow"), instala `requirements.txt` + `pyinstaller`, compila con el spec, y sube `dist/LiquidacionDeSueldos.exe` como artifact descargable desde la pestaña Actions del repo.
-- El `.exe` NO trae el `GROQ_API_KEY` embebido: hay que dejar un archivo `.env` (ver `.env.example`) al lado del `.exe` antes de ejecutarlo.
-- `app.py` detecta si corre "frozen" (`sys.frozen`) para: (1) buscar el `.env` junto al `.exe` en vez de en la carpeta temporal de extracción, y (2) resolver `templates/` desde `sys._MEIPASS`.
+- `procesar_sueldos.spec` — spec de PyInstaller (modo onefile). Empaqueta
+  `templates/` dentro del exe.
+- `.github/workflows/build-windows-exe.yml` — corre en cada push a `main` (o
+  manual con "Run workflow"), instala `requirements.txt` + `pyinstaller`, compila
+  con el spec, y sube `dist/LiquidacionDeSueldos.exe` como artifact.
+- `app.py` detecta si corre "frozen" (`sys.frozen`) para resolver `templates/`
+  desde `sys._MEIPASS`. El `.exe` no necesita ningún archivo al lado.

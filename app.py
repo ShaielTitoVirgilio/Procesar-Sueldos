@@ -1,22 +1,19 @@
+import math
 import os
 import shutil
 import sys
 import tempfile
-from flask import Flask, request, send_file, render_template, jsonify, Response
-from dotenv import load_dotenv
+from flask import Flask, request, render_template, jsonify, Response
 
-# Cuando corre como .exe (PyInstaller), el .env vive junto al ejecutable,
-# no en la carpeta temporal donde se descomprime el bundle (sys._MEIPASS).
+from pdf_parser import PDFSinTextoError, ReporteInvalidoError, parse_reporte
+from shifts import construir_turnos
+from calculator import calcular_liquidacion
+from excel_generator import generate_excel
+
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-load_dotenv(os.path.join(BASE_DIR, ".env"))
-
-from pdf_reader import extract_data_from_pdf
-from calculator import calculate_salary
-from pdf_generator import generate_pdf
 
 # Los templates sí se empaquetan dentro del .exe (sys._MEIPASS).
 TEMPLATE_DIR = os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "templates")
@@ -40,7 +37,9 @@ def procesar():
 
     try:
         precio_hora = float(precio_raw)
-        if precio_hora <= 0:
+        # isfinite descarta "nan" e "inf", que pasan el chequeo de > 0 y
+        # envenenarían todos los importes del Excel sin dar error.
+        if not math.isfinite(precio_hora) or precio_hora <= 0:
             raise ValueError
     except ValueError:
         return jsonify({"error": "Valor por hora inválido"}), 400
@@ -52,19 +51,25 @@ def procesar():
         pdf_file.save(tmp_pdf.name)
         tmp_pdf.close()
 
-        data = extract_data_from_pdf(tmp_pdf.name)
-        calculo = calculate_salary(data, precio_hora)
-        pdf_path = generate_pdf(data, calculo, tmp_dir)
+        data = parse_reporte(tmp_pdf.name)
+        turnos = construir_turnos(data["marcaciones"])
+        calculo = calcular_liquidacion(data, turnos, precio_hora)
+        xlsx_path = generate_excel(data, turnos, calculo, tmp_dir)
 
-        with open(pdf_path, "rb") as f:
-            pdf_bytes = f.read()
+        with open(xlsx_path, "rb") as f:
+            xlsx_bytes = f.read()
 
-        filename = os.path.basename(pdf_path)
+        filename = os.path.basename(xlsx_path)
         return Response(
-            pdf_bytes,
-            mimetype="application/pdf",
+            xlsx_bytes,
+            mimetype=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    except (PDFSinTextoError, ReporteInvalidoError) as e:
+        return jsonify({"error": str(e)}), 400
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -80,15 +85,38 @@ def procesar():
             pass
 
 
+def _puerto_libre(candidatos=(5001, 5050, 8000, 8080, 8501)):
+    """
+    Primer puerto realmente disponible.
+
+    Se evita el 5000 a propósito: en macOS el "Receptor AirPlay" escucha ahí y
+    le contesta HTTP 403 al navegador, aunque Flask haya levantado bien.
+    """
+    import socket
+
+    for puerto in candidatos:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", puerto))
+                return puerto
+            except OSError:
+                continue
+    return 0  # que el sistema elija uno
+
+
 if __name__ == "__main__":
     import threading
     import webbrowser
 
+    PUERTO = int(os.environ.get("PORT") or _puerto_libre())
+    URL = f"http://127.0.0.1:{PUERTO}"
+
     def abrir_navegador():
         import time
         time.sleep(1.5)
-        webbrowser.open("http://localhost:5000")
+        webbrowser.open(URL)
 
     threading.Thread(target=abrir_navegador, daemon=True).start()
-    print("\n  Abrí tu navegador en:  http://localhost:5000\n")
-    app.run(debug=False, port=5000)
+    print(f"\n  Abrí tu navegador en:  {URL}\n")
+    app.run(debug=False, host="127.0.0.1", port=PUERTO)

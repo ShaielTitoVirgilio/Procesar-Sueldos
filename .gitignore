@@ -6,3 +6,7 @@ __pycache__/
 build/
 dist/
 compilador/
+
+# Liquidaciones y reportes generados: llevan datos de empleados.
+*.xlsx
+salida_prueba/

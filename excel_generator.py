@@ -1,241 +1,475 @@
+"""
+Generación del Excel de liquidación.
+
+Una fila por TURNO (jornada continua), con fecha y hora completas de entrada y
+de salida. Así una jornada que cruza la medianoche se lee de un vistazo y no
+hay forma de confundir cuál es la entrada y cuál la salida.
+
+Las horas se escriben como VALORES DE TIEMPO de Excel (fracción de día) con
+formato `[h]:mm`, no como texto. Así la columna suma de verdad: la fila de
+totales es un `=SUM()` real y siempre cierra con lo que se ve arriba. Todos los
+importes son fórmulas encadenadas, así que si se corrige un dato el total se
+recalcula solo.
+
+Los turnos con marcaciones rotas van en una tabla aparte, en rojo, con una
+columna para completar a mano las horas que correspondan. Esa columna entra en
+el total con una fórmula, así el Excel se termina de liquidar solo.
+"""
+
+from __future__ import annotations
+
 import os
+import re
+
 import openpyxl
-from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from calculator import format_hours
+from openpyxl.worksheet.properties import PageSetupProperties
+
+from calculator import format_hours_seconds
+
+# ── Paleta ──────────────────────────────────────────────────────────────────
+AZUL_OSCURO = "1F4E79"
+AZUL_CLARO = "BDD7EE"
+AZUL_FILA = "EDF2F8"
+VERDE_OSCURO = "2E7D32"
+VERDE_CLARO = "E8F5E9"
+NARANJA_OSCURO = "E65100"
+NARANJA_CLARO = "FFFDE7"
+ROJO_OSCURO = "B71C1C"
+ROJO_CLARO = "FBE9E7"
+ROJO_ALERTA = "FFCDD2"
+VIOLETA_OSCURO = "6A1B9A"
+VIOLETA_CLARO = "F3E5F5"
+GRIS_OSCURO = "455A64"
+GRIS_CLARO = "F5F5F5"
+GRIS_TEXTO = "777777"
+BLANCO = "FFFFFF"
+
+# `[h]` acumula más de 24hs en vez de dar la vuelta. Se muestran los segundos,
+# igual que el reporte original, para que sumar a mano lo que se ve dé exacto.
+FMT_HORAS = "[h]:mm:ss"
+# Igual, pero muestra un guion cuando el valor es cero.
+FMT_HORAS_OPC = '[h]:mm:ss;[h]:mm:ss;"—"'
+FMT_MONEDA = '"$" #,##0.00'
+FMT_FECHA_HORA = "DD/MM/YYYY  HH:MM:SS"
+
+COLUMNAS = 7  # A..G
+UN_MINUTO_EN_HORAS = 1 / 60
 
 
 # ── Helpers de estilo ───────────────────────────────────────────────────────
 
-def _thin_border(color="BFBFBF"):
-    s = Side(style="thin", color=color)
-    return Border(left=s, right=s, top=s, bottom=s)
+def _borde(color="BFBFBF"):
+    lado = Side(style="thin", color=color)
+    return Border(left=lado, right=lado, top=lado, bottom=lado)
 
 
-def _fill(hex_color):
-    return PatternFill("solid", fgColor=hex_color)
+def _fill(color):
+    return PatternFill("solid", fgColor=color)
 
 
-def _font(bold=False, size=10, color="000000"):
-    return Font(bold=bold, size=size, color=color)
+def _estilar(ws, fila, col, bg=None):
+    """Aplica fondo y borde. Sirve también sobre celdas mergeadas."""
+    celda = ws.cell(row=fila, column=col)
+    celda.border = _borde()
+    if bg:
+        celda.fill = _fill(bg)
 
 
-def _align(h="center", v="center"):
-    return Alignment(horizontal=h, vertical=v)
+def _rango(ws, fila, col_inicio, col_fin, bg=None):
+    for col in range(col_inicio, col_fin + 1):
+        _estilar(ws, fila, col, bg)
 
 
-def _fill_range(ws, r1, c1, r2, c2, fill_obj, border_obj=None):
-    for r in range(r1, r2 + 1):
-        for c in range(c1, c2 + 1):
-            cell = ws.cell(row=r, column=c)
-            cell.fill = fill_obj
-            if border_obj:
-                cell.border = border_obj
+def _escribir(ws, fila, col, valor, *, bold=False, size=10, color="000000",
+              bg=None, h="center", italic=False, formato=None, wrap=False):
+    """Escribe una celda simple (no mergeada) con estilo."""
+    celda = ws.cell(row=fila, column=col, value=valor)
+    celda.font = Font(bold=bold, size=size, color=color, italic=italic)
+    celda.alignment = Alignment(horizontal=h, vertical="center", wrap_text=wrap)
+    celda.border = _borde()
+    if bg:
+        celda.fill = _fill(bg)
+    if formato:
+        celda.number_format = formato
+    return celda
+
+
+def _escribir_merge(ws, fila, col_inicio, col_fin, valor, **kwargs):
+    """
+    Mergea un rango horizontal y escribe en la celda superior izquierda.
+
+    En un rango mergeado solo esa celda acepta valor; a las demás hay que
+    aplicarles el fondo y el borde por separado o el merge se ve cortado.
+    """
+    ws.merge_cells(
+        start_row=fila, start_column=col_inicio, end_row=fila, end_column=col_fin
+    )
+    _rango(ws, fila, col_inicio, col_fin, kwargs.get("bg"))
+    return _escribir(ws, fila, col_inicio, valor, **kwargs)
+
+
+def _titulo_seccion(ws, fila, texto, bg):
+    _escribir_merge(ws, fila, 1, COLUMNAS, texto,
+                    bold=True, size=11, color=BLANCO, bg=bg, h="left")
+    ws.row_dimensions[fila].height = 20
+    return fila + 1
+
+
+def _serial(horas: float) -> float:
+    """
+    Horas decimales → fracción de día, que es como Excel guarda el tiempo.
+
+    Se redondea al segundo para que el valor guardado sea exactamente el que se
+    muestra: así sumar a mano la columna da el mismo número que el `=SUM()`.
+    """
+    return round((horas or 0.0) * 3600) / 3600 / 24
+
+
+def _serial_opcional(horas: float) -> float:
+    """
+    Como _serial. Existe aparte porque estas columnas usan un formato que
+    muestra un guion cuando el valor es exactamente cero; no se redondea nada
+    hacia cero, así la suma de la columna sigue cerrando al segundo.
+    """
+    return _serial(horas)
+
+
+def _fmt_momento(momento) -> str:
+    """datetime → '01/06/2026 18:32:20'. None → aviso de marcación faltante."""
+    if momento is None:
+        return "— sin marcar —"
+    return momento.strftime("%d/%m/%Y  %H:%M:%S")
+
+
+# ── Secciones ───────────────────────────────────────────────────────────────
+
+def _seccion_cabecera(ws, fila, data, calculo):
+    _escribir_merge(ws, fila, 1, COLUMNAS, f"LIQUIDACIÓN — {data['nombre']}",
+                    bold=True, size=14, color=BLANCO, bg=AZUL_OSCURO, h="left")
+    ws.row_dimensions[fila].height = 26
+    fila += 1
+
+    _escribir_merge(ws, fila, 1, COLUMNAS,
+                    f"Período: {data.get('periodo') or 's/d'}",
+                    size=9, color="595959", bg=GRIS_CLARO, h="left")
+    fila += 1
+
+    # Control de lectura: lo liquidado más lo excluido tiene que dar el total
+    # que declara el propio reporte. Si no da, se leyó algo mal.
+    if calculo.get("concilia"):
+        _escribir_merge(ws, fila, 1, COLUMNAS,
+                        "Las horas leídas coinciden exactamente con el total de "
+                        "horas del reporte, nada que revisar",
+                        size=9, bold=True, color=VERDE_OSCURO, bg=VERDE_CLARO,
+                        h="left")
+    else:
+        _escribir_merge(ws, fila, 1, COLUMNAS,
+                        "⚠ Las horas leídas no coinciden con el total del reporte "
+                        "— revisá el PDF",
+                        size=10, bold=True, color=ROJO_OSCURO, bg=ROJO_ALERTA,
+                        h="left")
+    ws.row_dimensions[fila].height = 20
+
+    return fila + 2
+
+
+def _seccion_turnos(ws, fila, validos):
+    """Devuelve (fila_siguiente, {concepto: celda_con_el_total})."""
+    fila = _titulo_seccion(
+        ws, fila,
+        f"JORNADAS TRABAJADAS  ({len(validos)} turnos que entran en la liquidación)",
+        VERDE_OSCURO,
+    )
+
+    for col, titulo in enumerate([
+        "Día", "ENTRADA (fecha y hora)", "SALIDA (fecha y hora)",
+        "Horas", "Extras", "Nocturnas", "Observaciones",
+    ], 1):
+        _escribir(ws, fila, col, titulo, bold=True, color=BLANCO,
+                  bg=AZUL_OSCURO, wrap=True)
+    ws.row_dimensions[fila].height = 28
+    fila_encabezado = fila
+    fila += 1
+
+    primera = fila
+    for indice, turno in enumerate(validos):
+        bg = BLANCO if indice % 2 == 0 else AZUL_FILA
+        cruza = turno["inicio"].date() != turno["fin"].date()
+        nota = " / ".join(filter(None, [
+            "cruza medianoche" if cruza else None,
+            turno.get("comentarios"),
+        ]))
+        extras = _serial_opcional(turno["extras"])
+        nocturnas = _serial_opcional(turno["nocturnas"])
+
+        _escribir(ws, fila, 1, turno["dia_jornada"], bg=bg)
+        _escribir(ws, fila, 2, _fmt_momento(turno["inicio"]), bg=bg)
+        _escribir(ws, fila, 3, _fmt_momento(turno["fin"]), bg=bg)
+        _escribir(ws, fila, 4, _serial(turno["horas"]), bold=True, bg=bg,
+                  formato=FMT_HORAS)
+        _escribir(ws, fila, 5, extras, bg=bg, bold=extras > 0,
+                  color=NARANJA_OSCURO if extras else "AAAAAA",
+                  formato=FMT_HORAS_OPC)
+        _escribir(ws, fila, 6, nocturnas, bg=bg,
+                  color=ROJO_OSCURO if nocturnas else "AAAAAA",
+                  formato=FMT_HORAS_OPC)
+        _escribir(ws, fila, 7, nota, bg=bg, h="left", size=9, color="595959")
+        fila += 1
+    ultima = fila - 1
+
+    _escribir(ws, fila, 1, "", bg=VERDE_OSCURO)
+    _escribir_merge(ws, fila, 2, 3, "TOTALES",
+                    bold=True, color=BLANCO, bg=VERDE_OSCURO, h="right")
+    totales = {}
+    for col, clave in ((4, "horas"), (5, "extras"), (6, "nocturnas")):
+        letra = get_column_letter(col)
+        valor = f"=SUM({letra}{primera}:{letra}{ultima})" if validos else 0
+        _escribir(ws, fila, col, valor, bold=True, color=BLANCO,
+                  bg=VERDE_OSCURO, formato=FMT_HORAS)
+        totales[clave] = f"{letra}{fila}"
+    _escribir(ws, fila, 7, "", bg=VERDE_OSCURO)
+    ws.row_dimensions[fila].height = 20
+
+    ws.print_title_rows = f"{fila_encabezado}:{fila_encabezado}"
+    return fila + 2, totales
+
+
+def _formulas_anomalia(turno, r):
+    """
+    Fórmulas de una fila de marcación incompleta.
+
+    La clave es MOD(salida - entrada, 1): devuelve el tiempo transcurrido
+    tratando la diferencia como menor a 24hs. Gracias a eso alcanza con que se
+    escriba SOLO LA HORA en la celda que falta —el día sale solo— y también
+    funciona si se escribe la fecha y hora completas.
+
+    Con la duración ya resuelta se reconstruye el inicio real del turno, y de
+    ahí salen las extras y las nocturnas con el mismo criterio que la tabla de
+    arriba: lo que pasa de 8hs, y el solape con la franja 00:00–06:30.
+    """
+    horas = f'=IF(OR(B{r}="",C{r}=""),"",MOD(C{r}-B{r},1))'
+
+    if turno["inicio"] is None and turno["fin"] is not None:
+        # Falta la entrada: el inicio se deduce restando la duración a la salida.
+        ini = f"(C{r}-D{r})"
+    elif turno["inicio"] is not None:
+        # La entrada es un dato real del reloj.
+        ini = f"B{r}"
+    else:
+        # No hay ninguna marca: se ancla al día de la jornada.
+        d = turno["fecha_jornada"]
+        ini = f"(DATE({d.year},{d.month},{d.day})+MOD(B{r},1))"
+
+    extras = f'=IF(D{r}="","",MAX(0,D{r}-8/24))'
+    nocturnas = (
+        f'=IF(D{r}="","",'
+        f"MAX(0,MIN({ini}+D{r},INT({ini})+6.5/24)-{ini})"
+        f"+MAX(0,MIN({ini}+D{r},INT({ini})+1+6.5/24)-MAX({ini},INT({ini})+1)))"
+    )
+    return horas, extras, nocturnas
+
+
+def _seccion_anomalias(ws, fila, anomalos):
+    """Devuelve (fila_siguiente, {concepto: celda_con_el_total}) o (fila, None)."""
+    if not anomalos:
+        return fila, None
+
+    fila = _titulo_seccion(
+        ws, fila, f"MARCACIONES INCOMPLETAS  ({len(anomalos)})", ROJO_OSCURO,
+    )
+
+    _escribir_merge(ws, fila, 1, COLUMNAS,
+                    "Formato de horas:  01:17   (hora:minutos). El día lo calcula solo.",
+                    size=9, italic=True, color=ROJO_OSCURO, bg=ROJO_CLARO, h="left")
+    fila += 1
+
+    for col, titulo in enumerate([
+        "Día", "ENTRADA (fecha y hora)", "SALIDA (fecha y hora)",
+        "Horas", "Extras", "Nocturnas", "Motivo",
+    ], 1):
+        _escribir(ws, fila, col, titulo, bold=True, color=BLANCO,
+                  bg=ROJO_OSCURO, wrap=True)
+    ws.row_dimensions[fila].height = 28
+    fila += 1
+
+    primera = fila
+    for turno in anomalos:
+        # Se deja editable la marca dudosa: la que falta, o la salida cuando
+        # están las dos pero la jornada no cierra.
+        entrada_editable = turno["inicio"] is None
+        salida_editable = not entrada_editable
+
+        _escribir(ws, fila, 1, turno["dia_jornada"], bg=ROJO_CLARO)
+        _escribir(ws, fila, 2, None if entrada_editable else turno["inicio"],
+                  bg=BLANCO if entrada_editable else ROJO_CLARO,
+                  formato=FMT_FECHA_HORA)
+        _escribir(ws, fila, 3, None if salida_editable else turno["fin"],
+                  bg=BLANCO if salida_editable else ROJO_CLARO,
+                  formato=FMT_FECHA_HORA)
+
+        horas, extras, nocturnas = _formulas_anomalia(turno, fila)
+        _escribir(ws, fila, 4, horas, bold=True, bg=VERDE_CLARO, formato=FMT_HORAS)
+        _escribir(ws, fila, 5, extras, bg=VERDE_CLARO, color=NARANJA_OSCURO,
+                  formato=FMT_HORAS_OPC)
+        _escribir(ws, fila, 6, nocturnas, bg=VERDE_CLARO, color=ROJO_OSCURO,
+                  formato=FMT_HORAS_OPC)
+
+        motivo = turno["motivo"]
+        if turno["inicio"] is not None and turno["fin"] is not None:
+            motivo += f" (el reloj marcó salida {turno['fin']:%d/%m/%Y %H:%M:%S})"
+        _escribir(ws, fila, 7, motivo, bg=ROJO_CLARO, h="left",
+                  size=9, color=ROJO_OSCURO, wrap=True)
+        fila += 1
+    ultima = fila - 1
+
+    _escribir(ws, fila, 1, "", bg=ROJO_OSCURO)
+    _escribir_merge(ws, fila, 2, 3, "TOTALES COMPLETADOS A MANO",
+                    bold=True, color=BLANCO, bg=ROJO_OSCURO, h="right")
+    totales = {}
+    for col, clave in ((4, "horas"), (5, "extras"), (6, "nocturnas")):
+        letra = get_column_letter(col)
+        _escribir(ws, fila, col, f"=SUM({letra}{primera}:{letra}{ultima})",
+                  bold=True, color=BLANCO, bg=ROJO_OSCURO, formato=FMT_HORAS)
+        totales[clave] = f"{letra}{fila}"
+    _escribir(ws, fila, 7, "", bg=ROJO_OSCURO)
+    ws.row_dimensions[fila].height = 20
+    return fila + 2, totales
+
+
+def _fila_concepto(ws, fila, etiqueta, celdas_horas, tarifa, texto_tarifa,
+                   bg_claro, bg_oscuro):
+    """
+    Una línea del cálculo: etiqueta | horas | tarifa | importe.
+
+    `celdas_horas` son las celdas de total a sumar: la de la tabla de jornadas
+    y, si hay, la de las marcaciones completadas a mano.
+    """
+    ws.row_dimensions[fila].height = 22
+    _escribir_merge(ws, fila, 1, 3, etiqueta,
+                    bold=True, color=BLANCO, bg=bg_oscuro, h="left")
+    _escribir(ws, fila, 4, "=" + "+".join(celdas_horas), bold=True, bg=bg_claro,
+              formato=FMT_HORAS)
+    _escribir_merge(ws, fila, 5, 6, f"×  {texto_tarifa}", bg=bg_claro, size=9)
+    # D es tiempo de Excel (fracción de día): ×24 lo pasa a horas.
+    _escribir(ws, fila, 7, f"=D{fila}*24*{tarifa}", bold=True, color=bg_oscuro,
+              bg=bg_claro, h="right", formato=FMT_MONEDA)
+    return f"G{fila}"
+
+
+def _seccion_calculo(ws, fila, calculo, totales, totales_mano):
+    """Devuelve (fila_siguiente, lista_de_celdas_de_importe)."""
+    precio = calculo["precio_hora"]
+    nocturna = calculo["precio_hora_nocturna"]
+    fila = _titulo_seccion(ws, fila, "CÁLCULO", AZUL_OSCURO)
+
+    def fuentes(clave):
+        # Las jornadas completadas a mano entran en el mismo total que las
+        # que vinieron bien del reloj, con extras y nocturnas incluidas.
+        if totales_mano:
+            return [totales[clave], totales_mano[clave]]
+        return [totales[clave]]
+
+    conceptos = [
+        ("HORAS TRABAJADAS", "horas", precio, f"$ {precio:,.2f} / hr",
+         VERDE_CLARO, VERDE_OSCURO),
+        ("HORAS EXTRAS", "extras", precio, f"$ {precio:,.2f} / hr",
+         NARANJA_CLARO, NARANJA_OSCURO),
+        ("HORAS NOCTURNAS", "nocturnas", nocturna,
+         f"$ {nocturna:,.2f} / hr (20%)", ROJO_CLARO, ROJO_OSCURO),
+    ]
+
+    celdas = []
+    for etiqueta, clave, tarifa, texto, bg_claro, bg_oscuro in conceptos:
+        celdas.append(_fila_concepto(ws, fila, etiqueta, fuentes(clave),
+                                     tarifa, texto, bg_claro, bg_oscuro))
+        fila += 1
+
+    return fila + 1, celdas
+
+
+def _seccion_ajustes(ws, fila):
+    """Devuelve (fila_siguiente, [(celda, signo), ...])."""
+    fila = _titulo_seccion(ws, fila, "AJUSTES (completar a mano)", GRIS_OSCURO)
+
+    _escribir_merge(ws, fila, 1, 6, "Concepto", bold=True, size=9,
+                    color=BLANCO, bg=GRIS_OSCURO, h="left")
+    _escribir(ws, fila, 7, "Importe", bold=True, size=9, color=BLANCO,
+              bg=GRIS_OSCURO)
+    fila += 1
+
+    ajustes = [
+        ("POR ANTIGÜEDAD", "D6EAF8", 1),
+        ("EXTRA", "D5F5E3", 1),
+        ("ADELANTOS (se resta del total)", "FADBD8", -1),
+    ]
+
+    celdas = []
+    for etiqueta, bg, signo in ajustes:
+        ws.row_dimensions[fila].height = 22
+        _escribir_merge(ws, fila, 1, 3, etiqueta, bold=True, bg=GRIS_CLARO, h="left")
+        _escribir_merge(ws, fila, 4, 6, "escribí el importe acá →",
+                        bg=bg, size=8, italic=True, color=GRIS_TEXTO, h="right")
+        _escribir(ws, fila, 7, None, bg=BLANCO, bold=True, h="right",
+                  formato=FMT_MONEDA)
+        celdas.append((f"G{fila}", signo))
+        fila += 1
+
+    return fila + 1, celdas
+
+
+def _seccion_total(ws, fila, celdas_importe, celdas_ajuste):
+    formula = "=SUM(" + ",".join(celdas_importe) + ")"
+    for celda, signo in celdas_ajuste:
+        formula += f"{'+' if signo > 0 else '-'}{celda}"
+
+    ws.row_dimensions[fila].height = 30
+    _escribir_merge(ws, fila, 1, 4, "TOTAL A PAGAR",
+                    bold=True, size=13, color=BLANCO, bg=AZUL_OSCURO, h="left")
+    _escribir_merge(ws, fila, 5, COLUMNAS, formula,
+                    bold=True, size=13, color=AZUL_OSCURO, bg=AZUL_CLARO,
+                    h="right", formato=FMT_MONEDA)
+    return fila + 2
+
+
+def _nombre_archivo(nombre: str) -> str:
+    """Windows rechaza \\ / : * ? " < > | en los nombres de archivo."""
+    limpio = re.sub(r'[\\/:*?"<>|]+', "-", nombre).replace(" ", "_").strip("._")
+    return f"Liquidacion_{limpio or 'SIN_NOMBRE'}.xlsx"
 
 
 # ── Generador principal ─────────────────────────────────────────────────────
 
-def generate_excel(data: dict, calculo: dict, output_dir: str) -> str:
+def generate_excel(data: dict, turnos: list, calculo: dict, output_dir: str) -> str:
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = data["nombre"][:31]
+    ws.title = "Liquidación"
 
-    # Anchos de columna: Nombre | Día | Fecha | Entró | Salió | Comentarios | Hs
-    col_widths = [18, 5, 20, 11, 11, 20, 14]
-    for i, w in enumerate(col_widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
+    for col, ancho in enumerate([7, 21, 21, 13, 14, 13, 32], 1):
+        ws.column_dimensions[get_column_letter(col)].width = ancho
 
-    brd = _thin_border()
-    row = 1
+    validos = [t for t in turnos if t["valido"]]
+    anomalos = [t for t in turnos if not t["valido"]]
 
-    # ── Cabecera del documento ──────────────────────────────────────────────
-    ws.merge_cells(f"A{row}:G{row}")
-    ws[f"A{row}"] = "EMPRESA, RUT: ."
-    ws[f"A{row}"].font = _font(bold=True, size=12)
-    ws[f"A{row}"].alignment = _align("left")
-    row += 1
+    fila = _seccion_cabecera(ws, 1, data, calculo)
+    fila, totales = _seccion_turnos(ws, fila, validos)
+    fila, totales_mano = _seccion_anomalias(ws, fila, anomalos)
+    fila, celdas_importe = _seccion_calculo(
+        ws, fila, calculo, totales, totales_mano
+    )
+    fila, celdas_ajuste = _seccion_ajustes(ws, fila)
+    fila = _seccion_total(ws, fila, celdas_importe, celdas_ajuste)
 
-    ws.merge_cells(f"A{row}:G{row}")
-    ws[f"A{row}"] = f"Período: {data['periodo']}"
-    ws[f"A{row}"].font = _font(size=9, color="595959")
-    ws[f"A{row}"].alignment = _align("left")
-    row += 2
+    # Deja fijos título, período y encabezado de la tabla de jornadas.
+    ws.freeze_panes = "A6"
 
-    # ── Encabezado de tabla ─────────────────────────────────────────────────
-    headers = ["Nombre", "Día", "Fecha", "Entró", "Salió", "Comentarios", "HHH:mm:ss"]
-    for c, h in enumerate(headers, 1):
-        cell = ws.cell(row=row, column=c, value=h)
-        cell.font = _font(bold=True, color="FFFFFF", size=10)
-        cell.fill = _fill("1F4E79")
-        cell.alignment = _align()
-        cell.border = brd
-    ws.row_dimensions[row].height = 20
-    row += 1
+    # Que entre en una hoja de ancho al imprimir.
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
 
-    # ── Filas de datos ──────────────────────────────────────────────────────
-    first_name = True
-    for i, reg in enumerate(data["registros"]):
-        bg = "FFFFFF" if i % 2 == 0 else "EDF2F8"
-        comentario = reg.get("comentarios") or ""
-        is_falto = "falt" in comentario.lower()
-
-        values = [
-            data["nombre"] if first_name else "",
-            reg.get("dia", ""),
-            reg.get("fecha", ""),
-            reg.get("entro", "") or "",
-            reg.get("salio", "") or "",
-            comentario,
-            reg.get("horas_trabajadas", "") or "",
-        ]
-        first_name = False
-
-        for c, val in enumerate(values, 1):
-            cell = ws.cell(row=row, column=c, value=val)
-            cell.fill = _fill(bg)
-            cell.alignment = _align()
-            cell.border = brd
-            if is_falto and c == 6:
-                cell.font = _font(color="CC0000")
-        row += 1
-
-    # ── Fila Total horas ────────────────────────────────────────────────────
-    _fill_range(ws, row, 1, row, 7, _fill("2E7D32"), brd)
-    ws.cell(row=row, column=6).value = "Total"
-    ws.cell(row=row, column=6).font = _font(bold=True, color="FFFFFF")
-    ws.cell(row=row, column=6).alignment = _align("right")
-    ws.cell(row=row, column=7).value = data["total_horas"]
-    ws.cell(row=row, column=7).font = _font(bold=True, color="FFFFFF")
-    ws.cell(row=row, column=7).alignment = _align()
-    ws.row_dimensions[row].height = 18
-    row += 2
-
-    # ── Sección de cálculos ─────────────────────────────────────────────────
-    precio = calculo["precio_hora"]
-
-    calc_items = [
-        (
-            "HORAS TOTALES",
-            calculo["total_horas"],
-            f"$ {precio:,.2f} / hr",
-            calculo["total_horas_comunes"],
-            "E8F5E9", "2E7D32",
-        ),
-        (
-            "HORAS EXTRAS",
-            calculo["horas_extras"],
-            f"$ {precio:,.2f} / hr",
-            calculo["total_horas_extras"],
-            "FFFDE7", "E65100",
-        ),
-        (
-            "HORAS NOCTURNAS",
-            calculo["horas_nocturnas"],
-            f"$ {precio * 0.20:,.2f} / hr (20%)",
-            calculo["total_horas_nocturnas"],
-            "FBE9E7", "B71C1C",
-        ),
-    ]
-
-    for label, horas, precio_str, total, bg_light, bg_dark in calc_items:
-        ws.row_dimensions[row].height = 22
-
-        # A-B: etiqueta (fondo oscuro)
-        ws.merge_cells(f"A{row}:B{row}")
-        ws[f"A{row}"] = label
-        ws[f"A{row}"].font = _font(bold=True, color="FFFFFF", size=10)
-        ws[f"A{row}"].fill = _fill(bg_dark)
-        ws[f"A{row}"].alignment = _align("left")
-        ws[f"A{row}"].border = brd
-        ws.cell(row=row, column=2).fill = _fill(bg_dark)
-        ws.cell(row=row, column=2).border = brd
-
-        # C: horas
-        ws.cell(row=row, column=3).value = format_hours(horas)
-        ws.cell(row=row, column=3).font = _font(bold=True, size=10)
-        ws.cell(row=row, column=3).fill = _fill(bg_light)
-        ws.cell(row=row, column=3).alignment = _align()
-        ws.cell(row=row, column=3).border = brd
-
-        # D: ×
-        ws.cell(row=row, column=4).value = "×"
-        ws.cell(row=row, column=4).fill = _fill(bg_light)
-        ws.cell(row=row, column=4).alignment = _align()
-        ws.cell(row=row, column=4).border = brd
-
-        # E: precio/hr
-        ws.cell(row=row, column=5).value = precio_str
-        ws.cell(row=row, column=5).fill = _fill(bg_light)
-        ws.cell(row=row, column=5).alignment = _align()
-        ws.cell(row=row, column=5).border = brd
-
-        # F: =
-        ws.cell(row=row, column=6).value = "="
-        ws.cell(row=row, column=6).fill = _fill(bg_light)
-        ws.cell(row=row, column=6).alignment = _align()
-        ws.cell(row=row, column=6).border = brd
-
-        # G: total $
-        ws.cell(row=row, column=7).value = f"$ {total:,.2f}"
-        ws.cell(row=row, column=7).font = _font(bold=True, color=bg_dark, size=10)
-        ws.cell(row=row, column=7).fill = _fill(bg_light)
-        ws.cell(row=row, column=7).alignment = _align("right")
-        ws.cell(row=row, column=7).border = brd
-
-        row += 1
-
-    row += 1
-
-    # ── Filas en blanco (se completan a mano) ───────────────────────────────
-    blank_items = [
-        ("POR ANTIGÜEDAD:", "D6EAF8"),
-        ("ADELANTOS:", "FADBD8"),
-        ("EXTRA:", "D5F5E3"),
-    ]
-
-    for label, bg in blank_items:
-        ws.row_dimensions[row].height = 22
-
-        ws.cell(row=row, column=1).value = label
-        ws.cell(row=row, column=1).font = _font(bold=True, size=10)
-        ws.cell(row=row, column=1).fill = _fill("F5F5F5")
-        ws.cell(row=row, column=1).alignment = _align("left")
-        ws.cell(row=row, column=1).border = brd
-
-        for c in range(2, 8):
-            cell = ws.cell(row=row, column=c)
-            cell.fill = _fill(bg)
-            cell.border = brd
-
-        row += 1
-
-    row += 1
-
-    # ── Fila TOTAL ──────────────────────────────────────────────────────────
-    ws.row_dimensions[row].height = 26
-
-    ws.merge_cells(f"A{row}:B{row}")
-    ws[f"A{row}"] = "TOTAL:"
-    ws[f"A{row}"].font = _font(bold=True, size=13, color="FFFFFF")
-    ws[f"A{row}"].fill = _fill("1F4E79")
-    ws[f"A{row}"].alignment = _align("left")
-    ws[f"A{row}"].border = brd
-    ws.cell(row=row, column=2).fill = _fill("1F4E79")
-    ws.cell(row=row, column=2).border = brd
-
-    ws.cell(row=row, column=3).value = "$"
-    ws.cell(row=row, column=3).font = _font(bold=True, size=13, color="1F4E79")
-    ws.cell(row=row, column=3).fill = _fill("BDD7EE")
-    ws.cell(row=row, column=3).alignment = _align("left")
-    ws.cell(row=row, column=3).border = brd
-
-    for c in range(4, 8):
-        ws.cell(row=row, column=c).fill = _fill("BDD7EE")
-        ws.cell(row=row, column=c).border = brd
-
-    # Guardar
-    safe_name = data["nombre"].replace(" ", "_").replace("/", "-")
-    filename = f"Liquidacion_{safe_name}.xlsx"
-    filepath = os.path.join(output_dir, filename)
-    wb.save(filepath)
-    return filepath
+    ruta = os.path.join(output_dir, _nombre_archivo(data["nombre"]))
+    wb.save(ruta)
+    return ruta
