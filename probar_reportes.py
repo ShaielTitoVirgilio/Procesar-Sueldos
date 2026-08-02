@@ -10,18 +10,28 @@ import sys
 
 from calculator import calcular_liquidacion, format_hours_seconds
 from excel_generator import generate_excel
-from pdf_parser import parse_reporte
+from pdf_parser import parse_empleados
 from shifts import construir_turnos
 
 PRECIO_HORA_PRUEBA = 250.0
 
 
 def probar(pdf_path: str, output_dir: str) -> None:
-    data = parse_reporte(pdf_path)
-    turnos = construir_turnos(data["marcaciones"])
-    calculo = calcular_liquidacion(data, turnos, PRECIO_HORA_PRUEBA)
-    ruta = generate_excel(data, turnos, calculo, output_dir)
+    liquidaciones = []
+    for data in parse_empleados(pdf_path):
+        turnos = construir_turnos(data["marcaciones"])
+        liquidaciones.append(
+            (data, turnos, calcular_liquidacion(data, turnos, PRECIO_HORA_PRUEBA))
+        )
+    ruta = generate_excel(liquidaciones, output_dir)
 
+    for data, turnos, calculo in liquidaciones:
+        _informe(data, turnos, calculo, pdf_path)
+    print(f"  Excel: {ruta}")
+    print()
+
+
+def _informe(data, turnos, calculo, pdf_path):
     anomalos = [t for t in turnos if not t["valido"]]
 
     print("=" * 72)
@@ -49,9 +59,6 @@ def probar(pdf_path: str, output_dir: str) -> None:
             entrada = turno["inicio"].strftime("%d/%m %H:%M:%S") if turno["inicio"] else "sin marcar   "
             salida = turno["fin"].strftime("%d/%m %H:%M:%S") if turno["fin"] else "sin marcar   "
             print(f"    {turno['dia_jornada']:<4} {entrada} → {salida}  {turno['motivo']}")
-
-    print(f"  Excel: {ruta}")
-    print()
 
 
 def main() -> None:

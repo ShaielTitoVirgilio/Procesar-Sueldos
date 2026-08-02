@@ -27,6 +27,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
 
 from calculator import format_hours_seconds
+from shifts import MAX_HORAS_TURNO
 
 # ── Paleta ──────────────────────────────────────────────────────────────────
 AZUL_OSCURO = "1F4E79"
@@ -150,7 +151,8 @@ def _fmt_momento(momento) -> str:
 
 # ── Secciones ───────────────────────────────────────────────────────────────
 
-def _seccion_cabecera(ws, fila, data, calculo):
+def _seccion_cabecera(ws, fila, data, calculo, precio_hora):
+    """Devuelve (fila_siguiente, celda_con_el_valor_hora)."""
     _escribir_merge(ws, fila, 1, COLUMNAS, f"LIQUIDACIÓN — {data['nombre']}",
                     bold=True, size=14, color=BLANCO, bg=AZUL_OSCURO, h="left")
     ws.row_dimensions[fila].height = 26
@@ -176,8 +178,21 @@ def _seccion_cabecera(ws, fila, data, calculo):
                         size=10, bold=True, color=ROJO_OSCURO, bg=ROJO_ALERTA,
                         h="left")
     ws.row_dimensions[fila].height = 20
+    fila += 1
 
-    return fila + 2
+    # El valor hora vive en la hoja, no en el código: cada empleado cobra lo
+    # suyo y cambiarlo acá recalcula toda la liquidación de esta pestaña.
+    ws.row_dimensions[fila].height = 24
+    _escribir_merge(ws, fila, 1, 3, "VALOR POR HORA DE ESTE EMPLEADO",
+                    bold=True, size=11, color=BLANCO, bg=VIOLETA_OSCURO, h="left")
+    _escribir(ws, fila, 4, precio_hora, bold=True, size=11, color=VIOLETA_OSCURO,
+              bg=BLANCO, formato=FMT_MONEDA)
+    _escribir_merge(ws, fila, 5, COLUMNAS,
+                    "cambiá este número y se recalcula toda la hoja",
+                    size=9, italic=True, color=GRIS_TEXTO, bg=VIOLETA_CLARO,
+                    h="left")
+
+    return fila + 2, f"$D${fila}"
 
 
 def _seccion_turnos(ws, fila, validos):
@@ -254,7 +269,17 @@ def _formulas_anomalia(turno, r):
     ahí salen las extras y las nocturnas con el mismo criterio que la tabla de
     arriba: lo que pasa de 8hs, y el solape con la franja 00:00–06:30.
     """
-    horas = f'=IF(OR(B{r}="",C{r}=""),"",MOD(C{r}-B{r},1))'
+    if turno["inicio"] is not None and turno["fin"] is not None:
+        # El reloj registró las dos marcas pero la jornada no cierra. La marca
+        # queda a la vista para poder corregirla, pero la fila NO suma nada
+        # mientras el lapso siga siendo imposible: recién cuando se corrige y
+        # baja de MAX_HORAS_TURNO empieza a contar sola.
+        horas = (
+            f'=IF(OR(B{r}="",C{r}=""),"",'
+            f'IF(C{r}-B{r}>{MAX_HORAS_TURNO:g}/24,"",MOD(C{r}-B{r},1)))'
+        )
+    else:
+        horas = f'=IF(OR(B{r}="",C{r}=""),"",MOD(C{r}-B{r},1))'
 
     if turno["inicio"] is None and turno["fin"] is not None:
         # Falta la entrada: el inicio se deduce restando la duración a la salida.
@@ -302,16 +327,18 @@ def _seccion_anomalias(ws, fila, anomalos):
     primera = fila
     for turno in anomalos:
         # Se deja editable la marca dudosa: la que falta, o la salida cuando
-        # están las dos pero la jornada no cierra.
+        # están las dos pero la jornada no cierra. La marca que el reloj sí
+        # registró NO se borra aunque sea la sospechosa: se muestra tal cual
+        # para poder corregirla sobre el dato original.
         entrada_editable = turno["inicio"] is None
         salida_editable = not entrada_editable
 
         _escribir(ws, fila, 1, turno["dia_jornada"], bg=ROJO_CLARO)
-        _escribir(ws, fila, 2, None if entrada_editable else turno["inicio"],
+        _escribir(ws, fila, 2, turno["inicio"],
                   bg=BLANCO if entrada_editable else ROJO_CLARO,
                   formato=FMT_FECHA_HORA_EDITABLE if entrada_editable
                   else FMT_FECHA_HORA)
-        _escribir(ws, fila, 3, None if salida_editable else turno["fin"],
+        _escribir(ws, fila, 3, turno["fin"],
                   bg=BLANCO if salida_editable else ROJO_CLARO,
                   formato=FMT_FECHA_HORA_EDITABLE if salida_editable
                   else FMT_FECHA_HORA)
@@ -323,10 +350,7 @@ def _seccion_anomalias(ws, fila, anomalos):
         _escribir(ws, fila, 6, nocturnas, bg=VERDE_CLARO, color=ROJO_OSCURO,
                   formato=FMT_HORAS_OPC)
 
-        motivo = turno["motivo"]
-        if turno["inicio"] is not None and turno["fin"] is not None:
-            motivo += f" (el reloj marcó salida {turno['fin']:%d/%m/%Y %H:%M:%S})"
-        _escribir(ws, fila, 7, motivo, bg=ROJO_CLARO, h="left",
+        _escribir(ws, fila, 7, turno["motivo"], bg=ROJO_CLARO, h="left",
                   size=9, color=ROJO_OSCURO, wrap=True)
         fila += 1
     ultima = fila - 1
@@ -345,30 +369,36 @@ def _seccion_anomalias(ws, fila, anomalos):
     return fila + 2, totales
 
 
-def _fila_concepto(ws, fila, etiqueta, celdas_horas, tarifa, texto_tarifa,
+def _fila_concepto(ws, fila, etiqueta, celdas_horas, celda_precio, factor,
                    bg_claro, bg_oscuro):
     """
     Una línea del cálculo: etiqueta | horas | tarifa | importe.
 
     `celdas_horas` son las celdas de total a sumar: la de la tabla de jornadas
-    y, si hay, la de las marcaciones completadas a mano.
+    y, si hay, la de las marcaciones completadas a mano. `factor` es 1 para las
+    horas comunes y extras, y 0.2 para las nocturnas.
     """
     ws.row_dimensions[fila].height = 22
     _escribir_merge(ws, fila, 1, 3, etiqueta,
                     bold=True, color=BLANCO, bg=bg_oscuro, h="left")
     _escribir(ws, fila, 4, "=" + "+".join(celdas_horas), bold=True, bg=bg_claro,
               formato=FMT_HORAS)
-    _escribir_merge(ws, fila, 5, 6, f"×  {texto_tarifa}", bg=bg_claro, size=9)
+
+    # La tarifa se muestra con una fórmula para que siga al valor hora.
+    tarifa = celda_precio if factor == 1 else f"{celda_precio}*{factor}"
+    sufijo = "" if factor == 1 else f" ({factor:.0%})"
+    _escribir_merge(ws, fila, 5, 6,
+                    f'="×  "&TEXT({tarifa},"$ #,##0.00")&" / hr{sufijo}"',
+                    bg=bg_claro, size=9)
+
     # D es tiempo de Excel (fracción de día): ×24 lo pasa a horas.
     _escribir(ws, fila, 7, f"=D{fila}*24*{tarifa}", bold=True, color=bg_oscuro,
               bg=bg_claro, h="right", formato=FMT_MONEDA)
     return f"G{fila}"
 
 
-def _seccion_calculo(ws, fila, calculo, totales, totales_mano):
+def _seccion_calculo(ws, fila, calculo, totales, totales_mano, celda_precio):
     """Devuelve (fila_siguiente, lista_de_celdas_de_importe)."""
-    precio = calculo["precio_hora"]
-    nocturna = calculo["precio_hora_nocturna"]
     fila = _titulo_seccion(ws, fila, "CÁLCULO", AZUL_OSCURO)
 
     def fuentes(clave):
@@ -379,21 +409,27 @@ def _seccion_calculo(ws, fila, calculo, totales, totales_mano):
         return [totales[clave]]
 
     conceptos = [
-        ("HORAS TRABAJADAS", "horas", precio, f"$ {precio:,.2f} / hr",
-         VERDE_CLARO, VERDE_OSCURO),
-        ("HORAS EXTRAS", "extras", precio, f"$ {precio:,.2f} / hr",
-         NARANJA_CLARO, NARANJA_OSCURO),
-        ("HORAS NOCTURNAS", "nocturnas", nocturna,
-         f"$ {nocturna:,.2f} / hr (20%)", ROJO_CLARO, ROJO_OSCURO),
+        ("HORAS TRABAJADAS", "horas", 1, VERDE_CLARO, VERDE_OSCURO),
+        ("HORAS EXTRAS", "extras", 1, NARANJA_CLARO, NARANJA_OSCURO),
+        ("HORAS NOCTURNAS", "nocturnas", calculo["porcentaje_nocturno"],
+         ROJO_CLARO, ROJO_OSCURO),
     ]
 
     celdas = []
-    for etiqueta, clave, tarifa, texto, bg_claro, bg_oscuro in conceptos:
+    for etiqueta, clave, factor, bg_claro, bg_oscuro in conceptos:
         celdas.append(_fila_concepto(ws, fila, etiqueta, fuentes(clave),
-                                     tarifa, texto, bg_claro, bg_oscuro))
+                                     celda_precio, factor, bg_claro, bg_oscuro))
         fila += 1
 
-    return fila + 1, celdas
+    # Subtotal de lo que calcula el sistema, antes de los ajustes manuales.
+    ws.row_dimensions[fila].height = 24
+    _escribir_merge(ws, fila, 1, 6, "SUBTOTAL (horas trabajadas, extras y nocturnas)",
+                    bold=True, size=11, color=BLANCO, bg=AZUL_OSCURO, h="right")
+    _escribir(ws, fila, 7, "=SUM(" + ",".join(celdas) + ")",
+              bold=True, size=11, color=AZUL_OSCURO, bg=AZUL_CLARO,
+              h="right", formato=FMT_MONEDA)
+
+    return fila + 2, celdas
 
 
 def _seccion_ajustes(ws, fila):
@@ -426,50 +462,59 @@ def _seccion_ajustes(ws, fila):
     return fila + 1, celdas
 
 
-def _seccion_total(ws, fila, celdas_importe, celdas_ajuste):
-    formula = "=SUM(" + ",".join(celdas_importe) + ")"
-    for celda, signo in celdas_ajuste:
-        formula += f"{'+' if signo > 0 else '-'}{celda}"
-
+def _seccion_total(ws, fila):
+    """El total final se completa a mano: el subtotal ya está más arriba."""
     ws.row_dimensions[fila].height = 30
     _escribir_merge(ws, fila, 1, 4, "TOTAL A PAGAR",
                     bold=True, size=13, color=BLANCO, bg=AZUL_OSCURO, h="left")
-    _escribir_merge(ws, fila, 5, COLUMNAS, formula,
-                    bold=True, size=13, color=AZUL_OSCURO, bg=AZUL_CLARO,
+    _escribir_merge(ws, fila, 5, COLUMNAS, None,
+                    bold=True, size=13, color=AZUL_OSCURO, bg=BLANCO,
                     h="right", formato=FMT_MONEDA)
     return fila + 2
 
 
-def _nombre_archivo(nombre: str) -> str:
+def _nombre_archivo(nombres: list) -> str:
     """Windows rechaza \\ / : * ? " < > | en los nombres de archivo."""
-    limpio = re.sub(r'[\\/:*?"<>|]+', "-", nombre).replace(" ", "_").strip("._")
-    return f"Liquidacion_{limpio or 'SIN_NOMBRE'}.xlsx"
+    if len(nombres) == 1:
+        limpio = re.sub(r'[\\/:*?"<>|]+', "-", nombres[0])
+        limpio = limpio.replace(" ", "_").strip("._")
+        return f"Liquidacion_{limpio or 'SIN_NOMBRE'}.xlsx"
+    return f"Liquidaciones_{len(nombres)}_empleados.xlsx"
 
 
-# ── Generador principal ─────────────────────────────────────────────────────
+def _nombre_hoja(nombre: str, usados: set) -> str:
+    """
+    Excel limita los nombres de pestaña a 31 caracteres y prohíbe [ ] : * ? / \\.
+    Además no pueden repetirse, y dos empleados pueden llamarse igual.
+    """
+    limpio = re.sub(r"[\[\]:*?/\\]+", "-", nombre).strip()[:31] or "EMPLEADO"
+    candidato, n = limpio, 2
+    while candidato.lower() in usados:
+        sufijo = f" ({n})"
+        candidato = limpio[: 31 - len(sufijo)] + sufijo
+        n += 1
+    usados.add(candidato.lower())
+    return candidato
 
-def generate_excel(data: dict, turnos: list, calculo: dict, output_dir: str) -> str:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Liquidación"
 
+def _escribir_hoja(ws, data, turnos, calculo, precio_hora):
+    """Vuelca la liquidación de un empleado en una hoja ya creada."""
     for col, ancho in enumerate([7, 21, 21, 13, 14, 13, 32], 1):
         ws.column_dimensions[get_column_letter(col)].width = ancho
 
     validos = [t for t in turnos if t["valido"]]
     anomalos = [t for t in turnos if not t["valido"]]
 
-    fila = _seccion_cabecera(ws, 1, data, calculo)
+    fila, celda_precio = _seccion_cabecera(ws, 1, data, calculo, precio_hora)
     fila, totales = _seccion_turnos(ws, fila, validos)
     fila, totales_mano = _seccion_anomalias(ws, fila, anomalos)
-    fila, celdas_importe = _seccion_calculo(
-        ws, fila, calculo, totales, totales_mano
-    )
-    fila, celdas_ajuste = _seccion_ajustes(ws, fila)
-    fila = _seccion_total(ws, fila, celdas_importe, celdas_ajuste)
+    fila, _ = _seccion_calculo(ws, fila, calculo, totales, totales_mano,
+                               celda_precio)
+    fila, _ = _seccion_ajustes(ws, fila)
+    _seccion_total(ws, fila)
 
-    # Deja fijos título, período y encabezado de la tabla de jornadas.
-    ws.freeze_panes = "A6"
+    # Deja fijos el encabezado de la hoja y el de la tabla de jornadas.
+    ws.freeze_panes = "A8"
 
     # Que entre en una hoja de ancho al imprimir.
     ws.page_setup.orientation = "landscape"
@@ -477,6 +522,26 @@ def generate_excel(data: dict, turnos: list, calculo: dict, output_dir: str) -> 
     ws.page_setup.fitToHeight = 0
     ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
 
-    ruta = os.path.join(output_dir, _nombre_archivo(data["nombre"]))
+
+# ── Generador principal ─────────────────────────────────────────────────────
+
+def generate_excel(liquidaciones: list, output_dir: str) -> str:
+    """
+    Arma un libro con UNA PESTAÑA POR EMPLEADO.
+
+    `liquidaciones` es una lista de tuplas (data, turnos, calculo), en el orden
+    en que van a aparecer las pestañas. Un reporte de una sola persona genera
+    un libro de una sola hoja, con la misma estructura.
+    """
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    usados = set()
+    for data, turnos, calculo in liquidaciones:
+        ws = wb.create_sheet(_nombre_hoja(data["nombre"], usados))
+        _escribir_hoja(ws, data, turnos, calculo, calculo["precio_hora"])
+
+    nombres = [d["nombre"] for d, _, _ in liquidaciones]
+    ruta = os.path.join(output_dir, _nombre_archivo(nombres))
     wb.save(ruta)
     return ruta

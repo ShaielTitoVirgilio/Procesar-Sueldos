@@ -5,7 +5,7 @@ import sys
 import tempfile
 from flask import Flask, request, render_template, jsonify, Response
 
-from pdf_parser import PDFSinTextoError, ReporteInvalidoError, parse_reporte
+from pdf_parser import PDFSinTextoError, ReporteInvalidoError, parse_empleados
 from shifts import construir_turnos
 from calculator import calcular_liquidacion
 from excel_generator import generate_excel
@@ -51,10 +51,15 @@ def procesar():
         pdf_file.save(tmp_pdf.name)
         tmp_pdf.close()
 
-        data = parse_reporte(tmp_pdf.name)
-        turnos = construir_turnos(data["marcaciones"])
-        calculo = calcular_liquidacion(data, turnos, precio_hora)
-        xlsx_path = generate_excel(data, turnos, calculo, tmp_dir)
+        # El PDF puede traer un empleado o el departamento entero: cada uno
+        # termina en su propia pestaña del mismo libro.
+        liquidaciones = []
+        for data in parse_empleados(tmp_pdf.name):
+            turnos = construir_turnos(data["marcaciones"])
+            calculo = calcular_liquidacion(data, turnos, precio_hora)
+            liquidaciones.append((data, turnos, calculo))
+
+        xlsx_path = generate_excel(liquidaciones, tmp_dir)
 
         with open(xlsx_path, "rb") as f:
             xlsx_bytes = f.read()

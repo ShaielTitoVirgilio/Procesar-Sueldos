@@ -101,9 +101,121 @@ def _extraer_periodo(doc) -> str:
     return ""
 
 
-def parse_reporte(pdf_path: str) -> dict:
+def _bloque_vacio(nombre: str) -> dict:
+    return {
+        "nombre": nombre,
+        "marcaciones": [],
+        "total_periodo": None,
+        "reg_periodo": None,
+        "ext_periodo": None,
+    }
+
+
+def _leer_bloques(doc):
     """
-    Lee el PDF y devuelve las marcaciones en orden cronológico.
+    Recorre el documento y devuelve un bloque por empleado.
+
+    El reporte del reloj puede traer una sola persona o el departamento
+    entero. En los dos casos la estructura es la misma: una fila con el
+    nombre en la columna Registrador abre el bloque, y la fila
+    "Total Período" lo cierra. Los bloques arrancan y terminan a mitad de
+    página, por eso se corta por fila y no por página.
+    """
+    bloques = []
+    actual = None
+    # La fecha y el día solo aparecen en la primera fila de cada grupo;
+    # las filas siguientes vienen vacías y heredan el valor anterior.
+    fecha_actual: date | None = None
+    dia_actual = ""
+    hubo_tabla = False
+    sin_fecha = 0
+
+    for pagina in doc:
+        tablas = pagina.find_tables()
+        if not tablas.tables:
+            continue
+        hubo_tabla = True
+
+        # Se recorren TODAS las tablas de la página: si alguna vez el reporte
+        # queda fragmentado en dos, quedarse con la primera perdería
+        # marcaciones en silencio.
+        for tabla in tablas.tables:
+            for fila in tabla.extract():
+                if len(fila) < 10 or _es_fila_encabezado(fila):
+                    continue
+
+                ent_sal = _celda(fila[COL_ENT_SAL])
+                registrador = _celda(fila[COL_REGISTRADOR])
+
+                nueva_fecha = parse_fecha(fila[COL_FECHA])
+                if nueva_fecha:
+                    fecha_actual = nueva_fecha
+                if _celda(fila[COL_DIA]):
+                    dia_actual = _celda(fila[COL_DIA])
+
+                # Fila de totales (del día, del período, del departamento).
+                if ent_sal.startswith("Total"):
+                    if (
+                        ent_sal in ("Total Período", "Total Periodo")
+                        and actual is not None
+                    ):
+                        actual["total_periodo"] = parse_duracion(fila[COL_HORAS])
+                        actual["reg_periodo"] = parse_duracion(fila[COL_REG])
+                        actual["ext_periodo"] = parse_duracion(fila[COL_EXT])
+                        bloques.append(actual)
+                        actual = None
+                        fecha_actual, dia_actual = None, ""
+                    continue
+
+                # Fila con el nombre del empleado: abre un bloque nuevo.
+                if (
+                    registrador
+                    and not registrador.startswith("Firma")
+                    and ent_sal not in ("Entró", "Salió")
+                ):
+                    if actual is not None:
+                        bloques.append(actual)
+                    actual = _bloque_vacio(registrador)
+                    fecha_actual, dia_actual = None, ""
+                    continue
+
+                if ent_sal not in ("Entró", "Salió"):
+                    continue
+
+                if actual is None:
+                    # Marcaciones antes de cualquier nombre: se guardan igual
+                    # para no perderlas.
+                    actual = _bloque_vacio("")
+
+                if fecha_actual is None:
+                    # Marcación sin fecha: se cuenta para abortar después en
+                    # vez de liquidar datos incompletos.
+                    sin_fecha += 1
+                    continue
+
+                actual["marcaciones"].append(
+                    {
+                        "fecha": fecha_actual,
+                        "dia": dia_actual,
+                        "hora": parse_hora(fila[COL_HORA]),
+                        "tipo": "E" if ent_sal == "Entró" else "S",
+                        "comentarios": _celda(fila[COL_COMENTARIOS]) or None,
+                        "horas_reporte": parse_duracion(fila[COL_HORAS]),
+                        "reg_reporte": parse_duracion(fila[COL_REG]),
+                        "ext_reporte": parse_duracion(fila[COL_EXT]),
+                    }
+                )
+
+    if actual is not None:
+        bloques.append(actual)
+
+    return bloques, hubo_tabla, sin_fecha
+
+
+def parse_empleados(pdf_path: str) -> list:
+    """
+    Lee el PDF y devuelve UN DICCIONARIO POR EMPLEADO, en el orden en que
+    aparecen. Un reporte individual devuelve una lista de un solo elemento.
 
     {
       "nombre": "FERNANDA",
@@ -125,95 +237,10 @@ def parse_reporte(pdf_path: str) -> dict:
     """
     doc = fitz.open(pdf_path)
     try:
-        nombre = ""
-        marcaciones = []
-        total_periodo = reg_periodo = ext_periodo = None
-        # La fecha y el día solo aparecen en la primera fila de cada grupo;
-        # las filas siguientes vienen vacías y heredan el valor anterior.
-        fecha_actual: date | None = None
-        dia_actual = ""
-        hubo_tabla = False
-        totales_periodo = 0
-        sin_fecha = 0
+        bloques, hubo_tabla, sin_fecha = _leer_bloques(doc)
+        bloques = [b for b in bloques if b["marcaciones"]]
 
-        for pagina in doc:
-            tablas = pagina.find_tables()
-            if not tablas.tables:
-                continue
-            hubo_tabla = True
-
-            # Se recorren TODAS las tablas de la página: si alguna vez el
-            # reporte queda fragmentado en dos, quedarse con la primera
-            # perdería marcaciones en silencio.
-            for tabla in tablas.tables:
-                for fila in tabla.extract():
-                    if len(fila) < 10 or _es_fila_encabezado(fila):
-                        continue
-
-                    ent_sal = _celda(fila[COL_ENT_SAL])
-                    registrador = _celda(fila[COL_REGISTRADOR])
-
-                    # Fecha/día: solo actualizar cuando la fila los trae.
-                    nueva_fecha = parse_fecha(fila[COL_FECHA])
-                    if nueva_fecha:
-                        fecha_actual = nueva_fecha
-                    if _celda(fila[COL_DIA]):
-                        dia_actual = _celda(fila[COL_DIA])
-
-                    # Fila de totales (del día, del período, del departamento).
-                    if ent_sal.startswith("Total"):
-                        if ent_sal in ("Total Período", "Total Periodo"):
-                            totales_periodo += 1
-                            if totales_periodo > 1:
-                                raise ReporteInvalidoError(
-                                    "El PDF contiene el reporte de más de un "
-                                    "empleado. Exportá y procesá un reporte por "
-                                    "persona."
-                                )
-                            total_periodo = parse_duracion(fila[COL_HORAS])
-                            reg_periodo = parse_duracion(fila[COL_REG])
-                            ext_periodo = parse_duracion(fila[COL_EXT])
-                        continue
-
-                    # Fila con el nombre del empleado: trae registrador y no es
-                    # una marcación ni una firma.
-                    if (
-                        registrador
-                        and not registrador.startswith("Firma")
-                        and ent_sal not in ("Entró", "Salió")
-                    ):
-                        if not nombre:
-                            nombre = registrador
-                        elif registrador != nombre:
-                            raise ReporteInvalidoError(
-                                f"El PDF contiene el reporte de más de un empleado "
-                                f"({nombre} y {registrador}). Exportá y procesá un "
-                                f"reporte por persona."
-                            )
-
-                    if ent_sal not in ("Entró", "Salió"):
-                        continue
-
-                    if fecha_actual is None:
-                        # Marcación antes de cualquier fecha: se cuenta para
-                        # abortar después en vez de liquidar datos incompletos.
-                        sin_fecha += 1
-                        continue
-
-                    marcaciones.append(
-                        {
-                            "fecha": fecha_actual,
-                            "dia": dia_actual,
-                            "hora": parse_hora(fila[COL_HORA]),
-                            "tipo": "E" if ent_sal == "Entró" else "S",
-                            "comentarios": _celda(fila[COL_COMENTARIOS]) or None,
-                            "horas_reporte": parse_duracion(fila[COL_HORAS]),
-                            "reg_reporte": parse_duracion(fila[COL_REG]),
-                            "ext_reporte": parse_duracion(fila[COL_EXT]),
-                        }
-                    )
-
-        if not hubo_tabla or not marcaciones:
+        if not hubo_tabla or not bloques:
             raise PDFSinTextoError(
                 "No se encontró una tabla de marcaciones legible en el PDF."
             )
@@ -226,14 +253,22 @@ def parse_reporte(pdf_path: str) -> dict:
                 "El reporte está incompleto o tiene un formato inesperado."
             )
 
-        return {
-            "nombre": (nombre or "SIN NOMBRE").upper(),
-            "periodo": _extraer_periodo(doc),
-            "marcaciones": marcaciones,
-            "total_periodo": total_periodo,
-            "reg_periodo": reg_periodo,
-            "ext_periodo": ext_periodo,
-            "origen": "parser",
-        }
+        periodo = _extraer_periodo(doc)
+        for bloque in bloques:
+            bloque["nombre"] = (bloque["nombre"] or "SIN NOMBRE").upper()
+            bloque["periodo"] = periodo
+            bloque["origen"] = "parser"
+        return bloques
     finally:
         doc.close()
+
+
+def parse_reporte(pdf_path: str) -> dict:
+    """Igual que parse_empleados, para PDFs de un solo empleado."""
+    empleados = parse_empleados(pdf_path)
+    if len(empleados) > 1:
+        nombres = ", ".join(e["nombre"] for e in empleados)
+        raise ReporteInvalidoError(
+            f"El PDF contiene {len(empleados)} empleados ({nombres})."
+        )
+    return empleados[0]
