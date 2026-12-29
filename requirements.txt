@@ -1,3 +1,5 @@
-PyMuPDF
-openpyxl
-flask
+# Versiones fijas: son las probadas contra los reportes reales. PyMuPDF es el que
+# lee la tabla del PDF; antes de subirlo, volver a probar el parser.
+PyMuPDF==1.26.5
+openpyxl==3.1.5
+flask==3.1.3
