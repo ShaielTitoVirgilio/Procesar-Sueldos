@@ -2,6 +2,9 @@
 Cálculos de la liquidación, sobre turnos ya emparejados.
 
 Reglas de negocio:
+  - Se redondea solo la ENTRADA (shifts.redondear_entrada). Las horas de cada
+    jornada se expresan en cuartos (7:30 son 7.5; 8:23 son 8.5) y el dinero se
+    calcula sobre ese número.
   - Horas extras: lo que excede las 8hs de UNA jornada continua. Un día con
     dos turnos cortos (mediodía y noche) no genera extras aunque entre los dos
     superen las 8hs; el reporte original sí las cuenta así, por eso los totales
@@ -16,20 +19,8 @@ from __future__ import annotations
 PORCENTAJE_NOCTURNO = 0.20
 
 
-def format_hours(decimal_hours: float) -> str:
-    """Convierte horas decimales a formato HH:MM."""
-    if decimal_hours is None:
-        return "—"
-    total_seconds = round(decimal_hours * 3600)
-    signo = "-" if total_seconds < 0 else ""
-    total_seconds = abs(total_seconds)
-    h = total_seconds // 3600
-    m = (total_seconds % 3600) // 60
-    return f"{signo}{h:02d}:{m:02d}"
-
-
 def format_hours_seconds(decimal_hours: float) -> str:
-    """Como format_hours pero con segundos, para conciliar contra el reporte."""
+    """Horas decimales a HHH:MM:SS, para conciliar contra el reporte."""
     if decimal_hours is None:
         return "—"
     total_seconds = round(decimal_hours * 3600)
@@ -51,9 +42,13 @@ def calcular_liquidacion(data: dict, turnos: list, precio_hora: float) -> dict:
     validos = [t for t in turnos if t["valido"]]
     anomalos = [t for t in turnos if not t["valido"]]
 
-    total_horas = sum(t["horas"] for t in validos)
+    # Lo que se paga: suma de las horas en cuartos de cada jornada.
+    total_horas = sum(t["horas_liquidadas"] for t in validos)
     horas_extras = sum(t["extras"] for t in validos)
     horas_nocturnas = sum(t["nocturnas"] for t in validos)
+
+    # Lo que marcó el reloj, sin redondear: solo para controlar la lectura.
+    horas_reloj = sum(t["horas"] for t in validos)
 
     # Horas que quedaron afuera y tienen duración calculable (las marcaciones
     # huérfanas no tienen duración: valen 0 y hay que reconstruirlas a mano).
@@ -73,7 +68,7 @@ def calcular_liquidacion(data: dict, turnos: list, precio_hora: float) -> dict:
     total_reporte = data.get("total_periodo")
     diferencia = None
     if total_reporte is not None:
-        diferencia = total_reporte - (total_horas + horas_excluidas_reporte)
+        diferencia = total_reporte - (horas_reloj + horas_excluidas_reporte)
 
     # Solo cuadra si lo leído explica el total del reporte al segundo.
     concilia = diferencia is not None and abs(diferencia) < 1 / 3600
@@ -87,6 +82,7 @@ def calcular_liquidacion(data: dict, turnos: list, precio_hora: float) -> dict:
         "turnos_anomalos": len(anomalos),
 
         "total_horas": total_horas,
+        "horas_reloj": horas_reloj,
         "horas_extras": horas_extras,
         "horas_nocturnas": horas_nocturnas,
 

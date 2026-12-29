@@ -93,13 +93,22 @@ app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
 
 - **Turno** = jornada continua (un `Entró` y el `Salió` que lo cierra). Se imputa
   al día en que **arrancó**, no al día en que cerró.
+- **Redondeo de la ENTRADA** (`shifts.redondear_entrada`): a la decena de
+  minutos, con 5 de margen alrededor de la hora y la media (6:55–7:05 → 7:00).
+  **La salida no se redondea nunca.** Las marcas se muestran sin redondear.
+- **Horas en cuartos** (`shifts.a_cuartos`): horas, extras y nocturnas se
+  expresan solo como x, x.25, x.5 o x.75, al más cercano (8:23 → 8.5), por
+  jornada. El dinero se calcula sobre ese número.
 - **Horas extras**: `max(0, horas_turno - 8)` **por jornada continua**, no por día.
   Un día con dos turnos de 5hs y 3hs **no** genera extras. El reporte original sí
-  las cuenta por día, así que los totales pueden diferir a propósito; la sección
-  de conciliación del Excel lo deja explícito.
+  las cuenta por día, así que los totales pueden diferir a propósito.
 - **Horas nocturnas**: las trabajadas entre **00:00 y 06:30**, calculadas como
   solape real del intervalo del turno con esa ventana. Se pagan al **20%** del
   valor hora, además de las horas comunes.
+- La **conciliación** contra el reporte usa las horas exactas (`horas_reloj`),
+  nunca las redondeadas.
+- El Excel aplica el mismo redondeo con fórmulas en las filas completadas a mano
+  (columnas ocultas H e I). Si se cambia la regla, cambiar los dos lados.
 - **Anomalías**: todo turno con marcación incompleta (faltó marcar, huérfano,
   salida anterior a la entrada, más de 16hs, o discrepancia con la duración del
   reporte) queda **fuera de todos los totales** y se liquida a mano. La
@@ -108,8 +117,8 @@ app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
 - El Excel deja para completar a mano: Antigüedad, Extra, Adelantos, el TOTAL A
   PAGAR final y las jornadas anómalas.
 - En las anomalías **falta una marca**, la celda queda en blanco y basta escribir
-  la hora (`01:17`): el día lo resuelve `MOD(salida-entrada,1)`, que da el tiempo
-  transcurrido asumiendo menos de 24hs. Si el reloj **sí registró las dos** pero
+  la hora (`01:17:00`): el día lo resuelve `MOD(salida-entrada,1440)`, que da el
+  tiempo transcurrido asumiendo menos de 24hs. Si el reloj **sí registró las dos** pero
   la jornada no cierra, la marca queda a la vista para corregirla y la fila no
   suma nada hasta que el lapso baje de 16hs.
 
@@ -137,14 +146,17 @@ app.py          Flask. POST /procesar recibe PDF + precio_hora, orquesta el
 
 ```python
 {"fecha_jornada": date, "dia_jornada": "lu.", "inicio": datetime|None,
- "fin": datetime|None, "horas": float, "horas_reporte": float|None,
+ "fin": datetime|None, "horas": float,        # exactas
+ "horas_liquidadas": float,                    # en cuartos, lo que se paga
+ "horas_reporte": float|None,
  "extras": float, "nocturnas": float, "valido": bool,
  "motivo": str|None, "comentarios": str|None}
 ```
 
 ## Validación contra reportes reales
 
-El pipeline concilia exacto contra los totales del propio reporte. Junio 2026,
+El pipeline concilia exacto contra los totales del propio reporte (las horas de
+estas tablas son las exactas del reloj, sin redondeo). Junio 2026,
 reportes individuales:
 
 | Empleado | Turnos válidos | Anomalías | Horas liquidadas | Total del reporte |

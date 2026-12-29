@@ -4,7 +4,7 @@ import sys
 
 from pdf_parser import PDFSinTextoError, ReporteInvalidoError, parse_empleados
 from shifts import construir_turnos
-from calculator import calcular_liquidacion, format_hours
+from calculator import calcular_liquidacion
 from excel_generator import generate_excel
 
 SEPARATOR = "─" * 58
@@ -74,9 +74,9 @@ def main():
     print(SEPARATOR)
     for data, _, calculo in liquidaciones:
         print(
-            f"  {data['nombre'][:21]:<22} {format_hours(calculo['total_horas']):>8} "
-            f"{format_hours(calculo['horas_extras']):>8} "
-            f"{format_hours(calculo['horas_nocturnas']):>8} "
+            f"  {data['nombre'][:21]:<22} {calculo['total_horas']:>8.2f} "
+            f"{calculo['horas_extras']:>8.2f} "
+            f"{calculo['horas_nocturnas']:>8.2f} "
             f"${calculo['subtotal']:>12,.2f}"
         )
     print(SEPARATOR)

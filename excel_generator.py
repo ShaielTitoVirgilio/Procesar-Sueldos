@@ -5,11 +5,10 @@ Una fila por TURNO (jornada continua), con fecha y hora completas de entrada y
 de salida. Así una jornada que cruza la medianoche se lee de un vistazo y no
 hay forma de confundir cuál es la entrada y cuál la salida.
 
-Las horas se escriben como VALORES DE TIEMPO de Excel (fracción de día) con
-formato `[h]:mm`, no como texto. Así la columna suma de verdad: la fila de
-totales es un `=SUM()` real y siempre cierra con lo que se ve arriba. Todos los
-importes son fórmulas encadenadas, así que si se corrige un dato el total se
-recalcula solo.
+Las marcas se muestran tal como salieron del reloj, pero las horas van en
+CUARTOS de hora (7:30 son 7.5), contadas desde la entrada redondeada. Son números
+comunes: la fila de totales es un `=SUM()` real y cada importe es horas x
+valor hora, así que si se corrige un dato el total se recalcula solo.
 
 Los turnos con marcaciones rotas van en una tabla aparte, en rojo, con una
 columna para completar a mano las horas que correspondan. Esa columna entra en
@@ -26,7 +25,6 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
 
-from calculator import format_hours_seconds
 from shifts import MAX_HORAS_TURNO
 
 # ── Paleta ──────────────────────────────────────────────────────────────────
@@ -47,11 +45,10 @@ GRIS_CLARO = "F5F5F5"
 GRIS_TEXTO = "777777"
 BLANCO = "FFFFFF"
 
-# `[h]` acumula más de 24hs en vez de dar la vuelta. Se muestran los segundos,
-# igual que el reporte original, para que sumar a mano lo que se ve dé exacto.
-FMT_HORAS = "[h]:mm:ss"
-# Igual, pero muestra un guion cuando el valor es cero.
-FMT_HORAS_OPC = '[h]:mm:ss;[h]:mm:ss;"—"'
+# Horas en cuartos: 8, 7.25, 7.5 (sin ",0" en las horas cerradas). La variante
+# opcional muestra un guion en cero.
+FMT_HORAS = "General"
+FMT_HORAS_OPC = 'General;-General;"—"'
 FMT_MONEDA = '"$" #,##0.00'
 FMT_FECHA_HORA = "DD/MM/YYYY  HH:MM:SS"
 # Para las celdas que completa el liquidador: si escribe solo la hora, Excel
@@ -61,7 +58,6 @@ FMT_FECHA_HORA = "DD/MM/YYYY  HH:MM:SS"
 FMT_FECHA_HORA_EDITABLE = "[<1]HH:MM:SS;DD/MM/YYYY  HH:MM:SS"
 
 COLUMNAS = 7  # A..G
-UN_MINUTO_EN_HORAS = 1 / 60
 
 
 # ── Helpers de estilo ───────────────────────────────────────────────────────
@@ -121,25 +117,6 @@ def _titulo_seccion(ws, fila, texto, bg):
                     bold=True, size=11, color=BLANCO, bg=bg, h="left")
     ws.row_dimensions[fila].height = 20
     return fila + 1
-
-
-def _serial(horas: float) -> float:
-    """
-    Horas decimales → fracción de día, que es como Excel guarda el tiempo.
-
-    Se redondea al segundo para que el valor guardado sea exactamente el que se
-    muestra: así sumar a mano la columna da el mismo número que el `=SUM()`.
-    """
-    return round((horas or 0.0) * 3600) / 3600 / 24
-
-
-def _serial_opcional(horas: float) -> float:
-    """
-    Como _serial. Existe aparte porque estas columnas usan un formato que
-    muestra un guion cuando el valor es exactamente cero; no se redondea nada
-    hacia cero, así la suma de la columna sigue cerrando al segundo.
-    """
-    return _serial(horas)
 
 
 def _fmt_momento(momento) -> str:
@@ -221,13 +198,13 @@ def _seccion_turnos(ws, fila, validos):
             "cruza medianoche" if cruza else None,
             turno.get("comentarios"),
         ]))
-        extras = _serial_opcional(turno["extras"])
-        nocturnas = _serial_opcional(turno["nocturnas"])
+        extras = turno["extras"]
+        nocturnas = turno["nocturnas"]
 
         _escribir(ws, fila, 1, turno["dia_jornada"], bg=bg)
         _escribir(ws, fila, 2, _fmt_momento(turno["inicio"]), bg=bg)
         _escribir(ws, fila, 3, _fmt_momento(turno["fin"]), bg=bg)
-        _escribir(ws, fila, 4, _serial(turno["horas"]), bold=True, bg=bg,
+        _escribir(ws, fila, 4, turno["horas_liquidadas"], bold=True, bg=bg,
                   formato=FMT_HORAS)
         _escribir(ws, fila, 5, extras, bg=bg, bold=extras > 0,
                   color=NARANJA_OSCURO if extras else "AAAAAA",
@@ -256,48 +233,65 @@ def _seccion_turnos(ws, fila, validos):
     return fila + 2, totales
 
 
+def _entrada_redondeada(celda):
+    """
+    Fórmula que redondea la entrada de `celda` y la devuelve en minutos.
+
+    Misma tabla que shifts.redondear_entrada. Sirve igual si se escribió solo
+    la hora o la fecha y hora completas.
+    """
+    m = f"INT(ROUND({celda}*86400,0)/60)"
+    resto = f"MOD({m},30)"
+    return (
+        f'=IF({celda}="","",{m}-{resto}'
+        f"+IF({resto}<=5,0,IF({resto}<=15,10,IF({resto}<=24,20,30))))"
+    )
+
+
+def _salida_exacta(celda):
+    """La salida en minutos, sin redondear."""
+    return f'=IF({celda}="","",ROUND({celda}*86400,0)/60)'
+
+
+def _cuartos(minutos):
+    """Minutos → horas en cuartos. Misma cuenta que shifts.a_cuartos."""
+    return f"ROUND(ROUND(({minutos})*60,0)/900,0)/4"
+
+
 def _formulas_anomalia(turno, r):
     """
     Fórmulas de una fila de marcación incompleta.
 
-    La clave es MOD(salida - entrada, 1): devuelve el tiempo transcurrido
-    tratando la diferencia como menor a 24hs. Gracias a eso alcanza con que se
-    escriba SOLO LA HORA en la celda que falta —el día sale solo— y también
-    funciona si se escribe la fecha y hora completas.
-
-    Con la duración ya resuelta se reconstruye el inicio real del turno, y de
-    ahí salen las extras y las nocturnas con el mismo criterio que la tabla de
-    arriba: lo que pasa de 8hs, y el solape con la franja 00:00–06:30.
+    Las columnas ocultas H e I tienen la entrada redondeada y la salida exacta,
+    en minutos. MOD(salida - entrada, 1440) da la duración aunque se haya
+    escrito solo la hora, porque un turno dura menos de 24hs.
     """
+    vacio = f'OR(B{r}="",C{r}="")'
+    # Si el redondeo de la entrada la deja apenas después de la salida, el MOD
+    # daría casi 24hs: en ese caso son 0.
+    lapso = f"MOD(I{r}-H{r},1440)"
+    duracion = f"IF({lapso}>1430,0,{lapso})"
+    valor = _cuartos(duracion)
+
     if turno["inicio"] is not None and turno["fin"] is not None:
-        # El reloj registró las dos marcas pero la jornada no cierra. La marca
-        # queda a la vista para poder corregirla, pero la fila NO suma nada
-        # mientras el lapso siga siendo imposible: recién cuando se corrige y
-        # baja de MAX_HORAS_TURNO empieza a contar sola.
+        # El reloj registró las dos marcas pero la jornada no cierra: la fila
+        # no suma nada mientras el lapso siga siendo imposible.
         horas = (
-            f'=IF(OR(B{r}="",C{r}=""),"",'
-            f'IF(C{r}-B{r}>{MAX_HORAS_TURNO:g}/24,"",MOD(C{r}-B{r},1)))'
+            f'=IF({vacio},"",'
+            f'IF(C{r}-B{r}>{MAX_HORAS_TURNO:g}/24,"",{valor}))'
         )
     else:
-        horas = f'=IF(OR(B{r}="",C{r}=""),"",MOD(C{r}-B{r},1))'
+        horas = f'=IF({vacio},"",{valor})'
 
-    if turno["inicio"] is None and turno["fin"] is not None:
-        # Falta la entrada: el inicio se deduce restando la duración a la salida.
-        ini = f"(C{r}-D{r})"
-    elif turno["inicio"] is not None:
-        # La entrada es un dato real del reloj.
-        ini = f"B{r}"
-    else:
-        # No hay ninguna marca: se ancla al día de la jornada.
-        d = turno["fecha_jornada"]
-        ini = f"(DATE({d.year},{d.month},{d.day})+MOD(B{r},1))"
+    extras = f'=IF(D{r}="","",MAX(0,D{r}-8))'
 
-    extras = f'=IF(D{r}="","",MAX(0,D{r}-8/24))'
-    nocturnas = (
-        f'=IF(D{r}="","",'
-        f"MAX(0,MIN({ini}+D{r},INT({ini})+6.5/24)-{ini})"
-        f"+MAX(0,MIN({ini}+D{r},INT({ini})+1+6.5/24)-MAX({ini},INT({ini})+1)))"
+    # Franja nocturna 00:00-06:30: minutos 0-390, y 1440-1830 si cruza el día.
+    ini = f"MOD(H{r},1440)"
+    fin = f"({ini}+{duracion})"
+    en_franja = (
+        f"MAX(0,MIN({fin},390)-{ini})+MAX(0,MIN({fin},1830)-MAX({ini},1440))"
     )
+    nocturnas = f'=IF(D{r}="","",{_cuartos(en_franja)})'
     return horas, extras, nocturnas
 
 
@@ -311,7 +305,7 @@ def _seccion_anomalias(ws, fila, anomalos):
     )
 
     _escribir_merge(ws, fila, 1, COLUMNAS,
-                    "Formato de horas:  01:17   (hora:minutos). El día lo calcula solo.",
+                    "Formato de horas:  19:00:00   (hora:minutos:segundos). El día lo calcula solo.",
                     size=9, italic=True, color=ROJO_OSCURO, bg=ROJO_CLARO, h="left")
     fila += 1
 
@@ -343,6 +337,8 @@ def _seccion_anomalias(ws, fila, anomalos):
                   formato=FMT_FECHA_HORA_EDITABLE if salida_editable
                   else FMT_FECHA_HORA)
 
+        ws.cell(row=fila, column=8, value=_entrada_redondeada(f"B{fila}"))
+        ws.cell(row=fila, column=9, value=_salida_exacta(f"C{fila}"))
         horas, extras, nocturnas = _formulas_anomalia(turno, fila)
         _escribir(ws, fila, 4, horas, bold=True, bg=VERDE_CLARO, formato=FMT_HORAS)
         _escribir(ws, fila, 5, extras, bg=VERDE_CLARO, color=NARANJA_OSCURO,
@@ -391,8 +387,7 @@ def _fila_concepto(ws, fila, etiqueta, celdas_horas, celda_precio, factor,
                     f'="×  "&TEXT({tarifa},"$ #,##0.00")&" / hr{sufijo}"',
                     bg=bg_claro, size=9)
 
-    # D es tiempo de Excel (fracción de día): ×24 lo pasa a horas.
-    _escribir(ws, fila, 7, f"=D{fila}*24*{tarifa}", bold=True, color=bg_oscuro,
+    _escribir(ws, fila, 7, f"=D{fila}*{tarifa}", bold=True, color=bg_oscuro,
               bg=bg_claro, h="right", formato=FMT_MONEDA)
     return f"G{fila}"
 
@@ -501,6 +496,10 @@ def _escribir_hoja(ws, data, turnos, calculo, precio_hora):
     """Vuelca la liquidación de un empleado en una hoja ya creada."""
     for col, ancho in enumerate([7, 21, 21, 13, 14, 13, 32], 1):
         ws.column_dimensions[get_column_letter(col)].width = ancho
+
+    # H e I: cuentas intermedias en minutos, no se muestran.
+    for letra in ("H", "I"):
+        ws.column_dimensions[letra].hidden = True
 
     validos = [t for t in turnos if t["valido"]]
     anomalos = [t for t in turnos if not t["valido"]]

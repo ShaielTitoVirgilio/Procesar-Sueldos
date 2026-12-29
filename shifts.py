@@ -29,6 +29,7 @@ TOLERANCIA_SEGUNDOS = 60
 JORNADA_NORMAL = 8.0
 
 
+
 # ── Motivos de anomalía ─────────────────────────────────────────────────────
 
 MOTIVO_SIN_SALIDA = "Entrada sin salida (faltó marcación)"
@@ -48,6 +49,38 @@ def _dt(marcacion) -> datetime | None:
     if marcacion is None or marcacion.get("hora") is None:
         return None
     return datetime.combine(marcacion["fecha"], marcacion["hora"])
+
+
+def redondear_entrada(momento: datetime) -> datetime:
+    """
+    Redondea la hora de ENTRADA. La salida nunca se redondea.
+
+    Alrededor de la hora y la media hay 5 minutos de margen (6:55 a 7:05 es
+    7:00; 8:25 a 8:35 es 8:30). El resto va a la decena: 7:08 es 7:10. Los
+    segundos se descartan antes, así 7:05:59 sigue siendo 7:00.
+
+    Las fórmulas del Excel (excel_generator) aplican esta misma tabla.
+    """
+    momento = momento.replace(second=0, microsecond=0)
+    resto = momento.minute % 30
+    if resto <= 5:
+        destino = 0
+    elif resto <= 15:
+        destino = 10
+    elif resto <= 24:
+        destino = 20
+    else:
+        destino = 30
+    return momento + timedelta(minutes=destino - resto)
+
+
+def a_cuartos(horas: float) -> float:
+    """
+    Horas en las únicas unidades que se pagan: x, x.25, x.5 o x.75, al cuarto
+    más cercano (8:23 es 8.5). El punto medio exacto sube.
+    """
+    segundos = max(0, round(horas * 3600))
+    return (segundos + 450) // 900 / 4
 
 
 def horas_nocturnas_turno(inicio: datetime, fin: datetime) -> float:
@@ -96,7 +129,8 @@ def _crear_turno(entrada, salida) -> dict:
         "dia_jornada": dia_jornada,
         "inicio": dt_entrada,
         "fin": dt_salida,
-        "horas": 0.0,
+        "horas": 0.0,            # exactas, para contrastar con el reporte
+        "horas_liquidadas": 0.0, # entrada redondeada, en cuartos de hora
         "horas_reporte": (salida or {}).get("horas_reporte"),
         "extras": 0.0,
         "nocturnas": 0.0,
@@ -158,8 +192,13 @@ def _crear_turno(entrada, salida) -> dict:
         turno["motivo"] = MOTIVO_DISCREPANCIA
         return turno
 
-    turno["extras"] = max(0.0, horas - JORNADA_NORMAL)
-    turno["nocturnas"] = horas_nocturnas_turno(dt_entrada, dt_salida)
+    # Lo que se paga: desde la entrada redondeada hasta la salida exacta,
+    # expresado en cuartos de hora.
+    inicio = redondear_entrada(dt_entrada)
+    liquidadas = a_cuartos((dt_salida - inicio).total_seconds() / 3600)
+    turno["horas_liquidadas"] = liquidadas
+    turno["extras"] = max(0.0, liquidadas - JORNADA_NORMAL)
+    turno["nocturnas"] = a_cuartos(horas_nocturnas_turno(inicio, dt_salida))
     turno["valido"] = True
     return turno
 
